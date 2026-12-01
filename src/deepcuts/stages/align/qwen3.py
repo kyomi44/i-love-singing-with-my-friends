@@ -1,0 +1,260 @@
+"""Frontier aligner: Qwen3-ForcedAligner-0.6B (Apache 2.0) inside vocal-island chunks.
+
+Why Qwen3-ForcedAligner-0.6B:
+  - Foundation audio-language forced aligner explicitly trained on singing and music/BGM as well as
+    speech, avoiding the spiky-emission bias of speech-only CTC models (MMS).
+  - Non-autoregressive timestamp prediction across word/character granularity, including native CJK.
+  - Apache 2.0 licensed, 0.6B params (fast on a single L4 GPU), handles up to 5-minute chunks
+    (we feed it bounded 5-35 s vocal-island chunks from Stage 1 + Stage 2).
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import tempfile
+from pathlib import Path
+
+from deepcuts.config import AlignConfig
+from deepcuts.errors import MissingExtra
+from deepcuts.models import Line, Word
+from deepcuts.stages.align.coarse import (
+    group_into_chunks,
+    match_lines_to_islands,
+    transcribe_islands,
+)
+from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
+from deepcuts.stages.align.matching import match_words
+from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
+from deepcuts.text import is_alignable
+
+log = logging.getLogger(__name__)
+
+DEFAULT_QWEN3_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
+
+# ISO 639-3 (meta.language) -> Qwen3-ForcedAligner language name.
+QWEN3_LANGUAGES: dict[str, str] = {
+    "eng": "English",
+    "chi": "Chinese",
+    "zho": "Chinese",
+    "cmn": "Chinese",
+    "yue": "Cantonese",
+    "jpn": "Japanese",
+    "kor": "Korean",
+    "fra": "French",
+    "fre": "French",
+    "deu": "German",
+    "ger": "German",
+    "spa": "Spanish",
+    "ita": "Italian",
+    "por": "Portuguese",
+    "rus": "Russian",
+    "ara": "Arabic",
+    "tur": "Turkish",
+    "vie": "Vietnamese",
+    "tha": "Thai",
+    "ind": "Indonesian",
+    "hin": "Hindi",
+}
+
+
+def qwen3_language(iso639_3: str) -> str:
+    """Map ISO 639-3 code to Qwen3-ForcedAligner's language name."""
+    return QWEN3_LANGUAGES.get(iso639_3.lower().strip(), "English")
+
+
+def _norm_chars(s: str) -> str:
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+
+def map_qwen_tokens(
+    words: list[Word], items: list[tuple[str, float, float]], offset: float
+) -> None:
+    """Map Qwen3-ForcedAligner `(text, start, end)` items back onto lyric `Word` objects.
+
+    Handles both word-level outputs (English, Romance, etc.) and character-level outputs (CJK)
+    where multiple returned items correspond to a single lyric word.
+    """
+    targets = [w for w in words if is_alignable(w.text)]
+    if not targets or not items:
+        return
+
+    # Fast path: word-level alignment via SequenceMatcher.
+    got_texts = [t for t, _, _ in items]
+    mapping = match_words([w.text for w in targets], got_texts)
+    matched = sum(1 for m in mapping if m is not None)
+    if matched >= max(1, len(targets) // 2):
+        for w, idx in zip(targets, mapping, strict=True):
+            if idx is None:
+                continue
+            _, s, e = items[idx]
+            w.start = offset + float(s)
+            w.end = offset + float(e)
+            w.confidence = 0.85
+        return
+
+    # Character-span fallback (e.g. Japanese/Chinese where aligner returns per-character items).
+    char_spans: list[tuple[str, float, float]] = []
+    for text, s, e in items:
+        norm = _norm_chars(text)
+        if not norm:
+            continue
+        dur = max(0.0, float(e) - float(s))
+        for k, ch in enumerate(norm):
+            cs = float(s) + dur * k / len(norm)
+            ce = float(s) + dur * (k + 1) / len(norm)
+            char_spans.append((ch, cs, ce))
+
+    if not char_spans:
+        return
+    cursor = 0
+    for w in targets:
+        want = _norm_chars(w.text)
+        if not want:
+            continue
+        # Find where `want` matches starting from cursor (small lookahead for minor drops).
+        found_start: int | None = None
+        found_end: int | None = None
+        for look in range(cursor, min(len(char_spans), cursor + 8)):
+            if char_spans[look][0] == want[0]:
+                end_pos = min(len(char_spans), look + len(want))
+                found_start = look
+                found_end = end_pos
+                break
+        if found_start is not None and found_end is not None and found_end > found_start:
+            w.start = offset + char_spans[found_start][1]
+            w.end = offset + char_spans[found_end - 1][2]
+            w.confidence = 0.85
+            cursor = found_end
+
+
+def _slice_chunk(audio: Path, start: float, end: float, dst: Path) -> Path:
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
+        "-i", str(audio),
+        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst),
+    ]  # fmt: skip
+    subprocess.run(cmd, check=True)
+    return dst
+
+
+class Qwen3Aligner:
+    """Four-stage frontier aligner: vocal islands -> coarse ASR match -> Qwen3 -> F0 polish."""
+
+    name = "qwen3"
+
+    def __init__(self, cfg: AlignConfig, device: str) -> None:
+        try:
+            import torch
+            from qwen_asr import Qwen3ForcedAligner
+        except ImportError as exc:
+            raise MissingExtra("align-qwen", "qwen-asr", cause=str(exc)) from exc
+        self._torch = torch
+        self.cfg = cfg
+        self.device = device
+        model_id = cfg.qwen3_model or DEFAULT_QWEN3_MODEL
+        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        device_map = "cuda:0" if device == "cuda" else device
+        self.model = Qwen3ForcedAligner.from_pretrained(
+            model_id,
+            dtype=dtype,
+            device_map=device_map,
+        )
+
+    def align(
+        self, audio: Path, lines: list[Line], language: str, strategy: str
+    ) -> tuple[list[Line], float | None]:
+        out = [line.model_copy(deep=True) for line in lines]
+        if not out:
+            return out, None
+
+        # Stage 1: Vocal features (energy + Silero VAD + SwiftF0) -> vocal islands.
+        feats = extract_vocal_features(
+            audio,
+            rel_db=self.cfg.silence_rel_db if self.cfg.silence_rel_db is not None else 35.0,
+            hangover_s=self.cfg.silence_hangover,
+            use_vad=self.cfg.use_vad,
+            use_f0=self.cfg.use_f0,
+        )
+        islands = detect_islands(
+            feats.active,
+            feats.levels_db,
+            feats.vad_probs if feats.has_vad else None,
+            feats.f0_voiced if feats.has_f0 else None,
+            feats.frame_s,
+            merge_gap=self.cfg.island_merge_gap,
+            min_dur=self.cfg.island_min_dur,
+            pad=self.cfg.island_pad,
+        )
+        log.info(
+            "detected %d vocal islands (%.1fs active / %.1fs total)",
+            len(islands),
+            sum(isl.duration for isl in islands),
+            feats.duration,
+        )
+
+        # Stage 2: Coarse ASR on islands + monotonic structural matching.
+        tokens = (
+            transcribe_islands(
+                audio, islands, language, self.device, model_name=self.cfg.coarse_asr_model
+            )
+            if self.cfg.coarse_asr and islands
+            else []
+        )
+        matches, offset = match_lines_to_islands(
+            out,
+            islands,
+            tokens or None,
+            duration=feats.duration,
+            pad_before=self.cfg.window_pad_before,
+            pad_after=self.cfg.window_pad_after,
+        )
+        chunks = group_into_chunks(matches)
+        log.info("grouped %d lines into %d singing chunks", len(out), len(chunks))
+
+        # Stage 3: Fine alignment inside each bounded singing chunk via Qwen3-ForcedAligner.
+        lang_name = qwen3_language(language)
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            for ci, chunk in enumerate(chunks):
+                chunk_words = [w for li in chunk.line_indices for w in out[li].words]
+                alignable = [w for w in chunk_words if is_alignable(w.text)]
+                if not alignable or chunk.end - chunk.start < 0.1:
+                    continue
+                chunk_wav = _slice_chunk(audio, chunk.start, chunk.end, tmp_dir / f"chunk_{ci}.wav")
+                text = " ".join(w.text for w in alignable)
+                try:
+                    with self._torch.inference_mode():
+                        res = self.model.align(
+                            audio=str(chunk_wav),
+                            text=text,
+                            language=lang_name,
+                        )
+                    items = [
+                        (str(item.text), float(item.start_time), float(item.end_time))
+                        for item in (res[0] if res else [])
+                    ]
+                    map_qwen_tokens(chunk_words, items, offset=chunk.start)
+                except Exception as exc:
+                    log.debug(
+                        "qwen3 alignment failed on chunk %d (%.1f-%.1fs): %s",
+                        ci,
+                        chunk.start,
+                        chunk.end,
+                        exc,
+                    )
+
+        # Stage 4: F0 voicing fit, onset snapping, and calibrated confidence.
+        fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
+        snap_to_onsets(
+            out,
+            feats.onset_strength,
+            feats.active,
+            feats.frame_s,
+            max_shift=self.cfg.onset_snap_ms / 1000.0,
+        )
+        calibrate_confidence(
+            out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
+        )
+        return out, offset

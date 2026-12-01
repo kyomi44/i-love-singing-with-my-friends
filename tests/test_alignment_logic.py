@@ -2,7 +2,14 @@ import pytest
 
 from deepcuts.config import AlignConfig
 from deepcuts.models import Line, Overrides, Word
-from deepcuts.stages.align.anchors import estimate_offset, line_windows, pick_best
+from deepcuts.stages.align.anchors import (
+    estimate_offset,
+    is_compact,
+    line_windows,
+    main_cluster,
+    pick_best,
+    word_clusters,
+)
 from deepcuts.stages.align.ctc import confidence
 from deepcuts.stages.align.matching import match_words
 from deepcuts.stages.align.postprocess import (
@@ -209,3 +216,74 @@ def test_clip_at_next_onset_leaves_legato_lines_alone():
     active = _activity([(10.0, 30.0)], n=2000)  # continuous singing across the line change
     windows = [(9.4, 21.0), (19.4, 31.0)]
     assert clip_at_next_onset(windows, [10.0, 20.0], active, 0.02) == windows
+
+
+def test_word_clusters_split_lines_at_long_silences():
+    # what the global pass made of "Morning in your funny little world" on a real song
+    split = Line(
+        words=[W("Morning", 305.4, 306.0, 0.66), W("in", 306.0, 307.6, 0.84),
+               W("your", 307.6, 308.7, 0.49), W("funny", 386.7, 387.3, 0.36),
+               W("little", 387.3, 389.6, 0.84), W("world", 389.6, 395.6, 0.97)]
+    )  # fmt: skip
+    assert word_clusters(split) == [[0, 1, 2], [3, 4, 5]]
+    assert not is_compact(split)
+    assert is_compact(Line(words=[W("a", 0, 1, 0.9), W("b", 4.5, 5, 0.9)]))  # 3.5 s pause is fine
+
+
+def test_pick_best_rejects_a_confident_but_split_line():
+    split = Line(words=[W("a", 10, 11, 0.95), W("b", 90, 95, 0.99)], anchor=10.0)
+    compact = Line(words=[W("a", 10, 11, 0.6), W("b", 11, 12, 0.5)], anchor=10.0)
+    [out] = pick_best([split], [compact])
+    assert out.words[1].start == 11  # the anchored, compact result wins despite lower confidence
+
+
+def test_main_cluster_is_where_most_words_are():
+    # "I don't know just when you get down": 2 words on a blip at 2:03, 6 sung at 2:53
+    line = Line(
+        words=[W("I", 123.6, 123.8, 0.02), W("don't", 126.7, 132.7, 0.99)]
+        + [W(t, 173.7 + k * 0.4, 174.0 + k * 0.4, 0.4) for k, t in
+           enumerate(["know", "just", "when", "you", "get", "down"])]
+    )  # fmt: skip
+    start, end = main_cluster(line)
+    assert start == 173.7 and end == pytest.approx(176.0)
+
+
+def test_pick_best_hands_a_repairable_line_on_when_neither_pass_worked():
+    # LRC stamped the line at 0:00: the anchored window was silent, nothing got timed
+    untimed = Line(words=[W("I"), W("know")], anchor=0.0)
+    split = Line(words=[W("I", 123.6, 123.8, 0.02), W("know", 173.7, 174.0, 0.3)], anchor=0.0)
+    [out] = pick_best([split], [untimed])
+    assert out.words[1].start == 173.7  # the timed (split) one, for ctc._recompact to fix
+
+
+def test_one_word_spanning_a_silence_also_splits_the_line():
+    # raw aligner output: no gap between words, but "don't" runs 47 s to the rest of the line
+    line = Line(
+        words=[W("I", 123.6, 123.8, 0.02), W("don't", 126.7, 173.7, 0.99),
+               W("know", 173.7, 174.1, 0.3), W("down", 175.8, 176.7, 0.4)]
+    )  # fmt: skip
+    assert word_clusters(line) == [[0, 1], [2, 3]]
+    assert not is_compact(line)
+    held = Line(words=[W("place", 36.2, 41.4, 0.95)])  # a 5 s held note is fine
+    assert is_compact(held)
+
+
+def test_main_cluster_ties_go_near_the_anchor_or_to_the_tighter_cluster():
+    def line(anchor):
+        return Line(
+            words=[W("Morning", 305.4, 306.0, 0.66), W("in", 306.0, 307.6, 0.84),
+                   W("your", 307.6, 308.7, 0.49), W("funny", 386.7, 387.3, 0.36),
+                   W("little", 387.3, 389.6, 0.84), W("world", 389.6, 403.7, 0.97)],
+            anchor=anchor,
+        )  # fmt: skip
+
+    assert main_cluster(line(305.4))[0] == 305.4  # nearest the LRC anchor
+    assert main_cluster(line(None))[0] == 305.4  # no anchor: 3 words in 3.3 s beat 3 in 17 s
+
+
+def test_pick_best_ignores_a_line_forced_into_silence():
+    # anchored pass on a silent window: compact, but every word at ~0 confidence
+    silent = Line(words=[W("I", 0.02, 0.04, 0.0), W("know", 0.14, 0.22, 0.0)], anchor=0.0)
+    split = Line(words=[W("I", 123.6, 123.8, 0.02), W("know", 173.7, 174.0, 0.3)], anchor=0.0)
+    [out] = pick_best([split], [silent])
+    assert out.words[1].start == 173.7  # the real (if split) one goes on to be repaired

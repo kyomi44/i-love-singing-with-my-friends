@@ -69,6 +69,12 @@ cd player && cargo test && cargo clippy -- -D warnings   # the Rust terminal pla
 - `-v` only sets the `deepcuts` logger to DEBUG: root DEBUG made Modal's grpc/hpack layer log auth tokens.
 - Dimming is `colorchannelmixer` (an RGB multiply). `drawbox=color=black@a` looked fine on images but washed
   YUV video frames out to grey (blue 0x224488 came out as (30, 37, 39) instead of about (18, 37, 75)).
+- A sung line is never split by a long silence. `anchors.py`: a result with a > 4 s gap between words, or one word
+  > 6 s (MAX_WORD_SPAN; the postprocess clamp would otherwise hide it), or line confidence < 0.05 (forced into masked
+  silence) isn't usable in `pick_best`; `ctc._recompact` re-aligns what's left inside the cluster with most words.
+  Seen on Happyness "Weird Little Birthday Girl": an LRC line stamped 0:00 but sung at 2:53 (53 s span), and a line
+  whose last words the global pass put 78 s later on backing vocals (90 s span). Cluster ties go to the LRC anchor
+  or the tighter cluster, never the more "confident" one. The `anchored`-only strategy can't repair a wrong anchor.
 - Stage fingerprints cover inputs and config, not code. After changing stage code use `-f align` etc.
 
 ## Status and next steps
@@ -79,6 +85,8 @@ cd player && cargo test && cargo clippy -- -D warnings   # the Rust terminal pla
 - Run on real audio (Nov 2026, Black Country, New Road "Salem Sisters", via Modal): `separate/local.py`,
   `align/ctc.py`. A 3-min song takes ~2 min (separation ~80 s round trip, align ~20 s, render ~11 s).
   Flagging = line mean < 0.35 or any word < 0.2: on that song it caught exactly the lines with overlapping voices.
+- Second real song: Happyness "Weird Little Birthday Girl" (9 min, 16 sparse lines, a 2:50 instrumental intro):
+  ~5 min end to end (separation 3:16). It exposed the split-line bug above; the fix left Salem Sisters unchanged.
 - **Not yet run on real audio:** `stages/diarize.py`, `stages/separate/mvsep.py` (MVSEP's `files` response shape
   is undocumented; `_download` is defensive).
 - Next: overlapping second voices written as parentheticals. The karaoke model puts that voice on the backing stem,

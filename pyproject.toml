@@ -25,6 +25,15 @@ align = [
   "torch>=2.3",
   "ctc-forced-aligner @ git+https://github.com/MahmoudAshraf97/ctc-forced-aligner.git",
 ]
+# Frontier alignment extras: Qwen3-ForcedAligner-0.6B + Silero VAD + SwiftF0 + faster-whisper
+# coarse island ASR. Installed optionally so core/legacy align stays lightweight.
+align-qwen = [
+  "torch>=2.3",
+  "qwen-asr>=0.0.6",
+  "silero-vad>=5.1",
+  "swift-f0>=0.1",
+  "faster-whisper>=1.1",
+]
 # Duet / call-and-response singer detection (experimental on singing).
 diarize = ["pyannote.audio>=4.0"]
 # Pull audio from a URL (Bandcamp, YouTube, SoundCloud...).

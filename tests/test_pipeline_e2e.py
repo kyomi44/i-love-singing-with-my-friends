@@ -84,7 +84,7 @@ def test_make_then_cached_rerun_then_edit_lyrics(env):
     stems = json.loads(song.stems_path.read_text())
     assert stems["karaoke"] == "stems/karaoke.wav" and (song.root / stems["lead"]).exists()
     aln = song.load_alignment()
-    assert aln.lrc_offset == 0.3 and aln.strategy == "auto"
+    assert aln.lrc_offset == 0.3 and aln.strategy == "islands"
     assert aln.lines[2].singer == "B" and aln.lines[1].anchor_end == 8.0
     assert all(w.timed for line in aln.lines for w in line.words)
     ass = res.outputs["ass"].read_text()

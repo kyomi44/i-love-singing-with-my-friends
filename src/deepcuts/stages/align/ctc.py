@@ -19,8 +19,21 @@ from deepcuts.config import AlignConfig
 from deepcuts.errors import MissingExtra
 from deepcuts.models import Line, Word
 from deepcuts.stages.align.activity import active_frames, clip_at_next_onset, fit_to_activity
-from deepcuts.stages.align.anchors import estimate_offset, line_windows, pick_best
+from deepcuts.stages.align.anchors import (
+    estimate_offset,
+    is_compact,
+    line_windows,
+    main_cluster,
+    pick_best,
+)
+from deepcuts.stages.align.coarse import (
+    group_into_chunks,
+    match_lines_to_islands,
+    transcribe_islands,
+)
+from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
 from deepcuts.stages.align.matching import match_words
+from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
 from deepcuts.text import is_alignable
 
 log = logging.getLogger(__name__)
@@ -46,6 +59,7 @@ class CtcAligner:
         self._cfa = cfa
         self._torch = torch
         self.cfg = cfg
+        self.device = device
         kwargs: dict = {"dtype": torch.float16 if device == "cuda" else torch.float32}
         if cfg.ctc_model:
             kwargs["model_path"] = cfg.ctc_model
@@ -64,15 +78,103 @@ class CtcAligner:
             )
         self.stride_ms = float(stride)
         duration = emissions.shape[0] * self.stride_ms / 1000.0
-        # Vocal activity keeps words where somebody is actually singing (see activity.py):
-        # masked emissions, windows that stop at the next line's onset, spans fitted afterwards.
+        if strategy == "islands":
+            return self._align_islands(audio, emissions, lines, language, duration)
+        # Legacy path (auto / global / anchored): vocal activity masks emissions in silence,
+        # clips anchored windows at the next line's onset, and fits word spans afterwards.
         self._active = self._activity(wav, int(emissions.shape[0]))
         if self._active is not None:
             emissions = self._mask_silence(emissions, self._active)
         lines, offset = self._align_all(emissions, lines, language, strategy, duration)
+        self._recompact(emissions, lines, language, duration)
         if self._active is not None:
             fit_to_activity(lines, self._active, self.stride_ms / 1000.0)
         return lines, offset
+
+    def _align_islands(
+        self, audio: Path, emissions, lines: list[Line], language: str, duration: float
+    ) -> tuple[list[Line], float | None]:
+        """Four-stage frontier flow using CTC emissions inside matched vocal-island chunks."""
+        out = [line.model_copy(deep=True) for line in lines]
+        if not out:
+            return out, None
+        frame_s = self.stride_ms / 1000.0
+        feats = extract_vocal_features(
+            audio,
+            frame_s=frame_s,
+            rel_db=self.cfg.silence_rel_db if self.cfg.silence_rel_db is not None else 35.0,
+            hangover_s=self.cfg.silence_hangover,
+            use_vad=self.cfg.use_vad,
+            use_f0=self.cfg.use_f0,
+        )
+        # Pad/trim active mask to exact emissions frame count.
+        n_em = int(emissions.shape[0])
+        active = (feats.active + [False] * max(0, n_em - len(feats.active)))[:n_em]
+        if any(active):
+            emissions = self._mask_silence(emissions, active)
+
+        islands = detect_islands(
+            feats.active,
+            feats.levels_db,
+            feats.vad_probs if feats.has_vad else None,
+            feats.f0_voiced if feats.has_f0 else None,
+            feats.frame_s,
+            merge_gap=self.cfg.island_merge_gap,
+            min_dur=self.cfg.island_min_dur,
+            pad=self.cfg.island_pad,
+        )
+        log.info(
+            "detected %d vocal islands (%.1fs active / %.1fs total)",
+            len(islands),
+            sum(isl.duration for isl in islands),
+            duration,
+        )
+        tokens = (
+            transcribe_islands(
+                audio, islands, language, self.device, model_name=self.cfg.coarse_asr_model
+            )
+            if self.cfg.coarse_asr and islands
+            else []
+        )
+        matches, offset = match_lines_to_islands(
+            out,
+            islands,
+            tokens or None,
+            duration=duration,
+            pad_before=self.cfg.window_pad_before,
+            pad_after=self.cfg.window_pad_after,
+        )
+        chunks = group_into_chunks(matches)
+        log.info("grouped %d lines into %d singing chunks", len(out), len(chunks))
+
+        for chunk in chunks:
+            chunk_words = [w for li in chunk.line_indices for w in out[li].words]
+            star = "edges" if len(chunk.line_indices) == 1 else "segment"
+            if not self._align_words(
+                emissions, chunk_words, chunk.start, chunk.end, language, star
+            ):
+                log.debug(
+                    "chunk alignment failed (%.1f-%.1fs, lines %s); falling back per-line",
+                    chunk.start,
+                    chunk.end,
+                    chunk.line_indices,
+                )
+                for li in chunk.line_indices:
+                    m = matches[li]
+                    self._align_words(emissions, out[li].words, m.start, m.end, language, "edges")
+
+        fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
+        snap_to_onsets(
+            out,
+            feats.onset_strength,
+            feats.active,
+            feats.frame_s,
+            max_shift=self.cfg.onset_snap_ms / 1000.0,
+        )
+        calibrate_confidence(
+            out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
+        )
+        return out, offset
 
     def _align_all(
         self, emissions, lines: list[Line], language: str, strategy: str, duration: float
@@ -122,6 +224,47 @@ class CtcAligner:
             if not self._align_words(emissions, line.words, ws, we, language, "edges"):
                 log.debug("line window alignment failed, will interpolate: %r", line.text)
         return out
+
+    def _recompact(self, emissions, lines: list[Line], language: str, duration: float) -> None:
+        """Re-align lines whose words are split by a long silence, inside the main cluster.
+
+        Happens when neither pass could place a line properly: e.g. an LRC line stamped at 0:00
+        that's really sung at 2:53 sends the anchored pass to a silent window, and the global
+        pass hooks a word or two onto an unrelated vocal blip a minute earlier. The cluster with
+        most of the words is where the line is; widen it to the singing around it (bounded by
+        the neighbouring lines) and align the whole line again there.
+        """
+        fps = 1000.0 / self.stride_ms
+        active = self._active
+        for i, line in enumerate(lines):
+            if is_compact(line):
+                continue
+            span = main_cluster(line)
+            if span is None:
+                continue
+            prev_end = next((ln.end for ln in reversed(lines[:i]) if ln.end is not None), 0.0)
+            next_start = next((ln.start for ln in lines[i + 1 :] if ln.start is not None), duration)
+            a, b = int(span[0] * fps), int(span[1] * fps)
+            if active is not None:  # take in the whole stretch of singing around the cluster
+                while a > 0 and active[a - 1] and (a - 1) / fps > prev_end:
+                    a -= 1
+                while b < len(active) and active[b] and (b + 1) / fps < next_start:
+                    b += 1
+            ws = max(prev_end, a / fps - 0.3)
+            we = min(next_start, b / fps + 0.3)
+            trial = line.model_copy(deep=True)
+            for w in trial.words:
+                w.start = w.end = w.confidence = None
+            if (
+                self._align_words(emissions, trial.words, ws, we, language, "edges")
+                and all(w.timed for w in trial.words if is_alignable(w.text))
+                and is_compact(trial)
+            ):
+                log.info(
+                    "line %d was split across %.0f s; re-aligned in %.1f-%.1f s: %r",
+                    i + 1, (line.end or 0) - (line.start or 0), ws, we, line.text,
+                )  # fmt: skip
+                line.words = trial.words
 
     def _activity(self, wav, frames: int) -> list[bool] | None:
         """Per-emission-frame vocal activity of the stem (see activity.py), or None if disabled."""

@@ -26,24 +26,27 @@
 
 ## Alignment in detail
 
+The default `islands` strategy decouples *where singing happens*, *which line belongs where*,
+and *exact word boundaries* into four stages (supported by both `qwen3` and `ctc` aligners):
+
 ```
-vocal stem ──► MMS emissions (once, 20 ms frames)
-                     │
-     ┌───────────────┴────────────────┐
- global pass                     anchored pass (synced lyrics only)
- all words, <star> between       per line: window = [anchor+offset-0.6s, next anchor+offset+1.0s]
- every word                      <star> at the edges absorbs neighbouring lines' audio
-     │                                │
-     └──► offset = median(aligned line start - LRC anchor) over confident lines
-                                      │
-                   per line: keep anchored unless global is clearly more confident
-                                      │
-            post-process: interpolate untimed words (digits, symbols, failures)
-                          → clamp runaway words → monotonic → close micro-gaps
+lead stem ──► [1. islands.py] Energy + Silero VAD + SwiftF0 voicing ──► Vocal Islands
+                                                                              │
+              [2. coarse.py] Fast ASR on islands only (~2s GPU)               │
+                             + fuzzy monotonic DP vs known lyrics             │
+                             (LRC = soft prior, not hard window)              │
+                                                                              ▼
+              [3. qwen3.py / ctc.py] Fine alignment per bounded singing chunk (5-35s)
+                                                                              │
+                                                                              ▼
+              [4. polish.py] F0-bounded holds + vocal-onset snapping + calibrated confidence
+                                                                              │
+                                                                              ▼
+              [postprocess.py] interpolate untimed -> clamp -> monotonic -> close micro-gaps
 ```
 
-Confidence per word is `exp(mean log-prob over its frames)`. It's a relative signal: use it to
-rank lines worth checking, not as a calibrated probability.
+Legacy CTC strategies (`auto`, `global`, `anchored`) remain available via `--strategy auto`
+for direct comparison.
 
 ## Layout
 

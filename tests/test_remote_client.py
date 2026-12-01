@@ -48,7 +48,11 @@ class FakeWorker:
         for i, line in enumerate(out):
             for j, w in enumerate(line.words):
                 w.start, w.end, w.confidence = i + j * 0.3, i + j * 0.3 + 0.25, 0.8
-        return [x.model_dump(mode="json") for x in out], 0.5
+        return {
+            "lines": [x.model_dump(mode="json") for x in out],
+            "offset": 0.5,
+            "log": ["aligned"],
+        }
 
 
 @pytest.fixture
@@ -110,7 +114,7 @@ def test_alignment_runs_remotely_and_is_postprocessed_locally(song, fake):
     aln = run_alignment(meta, lyrics, stems, cfg)
     assert len(fake.align.calls) == 1
     _, sent_lines, language, strategy, _ = fake.align.calls[0]
-    assert language == "eng" and strategy == "auto" and sent_lines[0]["anchor"] == 1.0
+    assert language == "eng" and strategy == "islands" and sent_lines[0]["anchor"] == 1.0
     assert aln.lrc_offset == 0.5 and aln.aligner == "ctc"
     assert all(w.timed for line in aln.lines for w in line.words)
 

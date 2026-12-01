@@ -34,6 +34,10 @@ def resolve_device(pref: str) -> str:
 
 
 def get_aligner(cfg: AlignConfig, device: str) -> Aligner:
+    if cfg.aligner == "qwen3":
+        from deepcuts.stages.align.qwen3 import Qwen3Aligner
+
+        return Qwen3Aligner(cfg, device)
     if cfg.aligner == "whisperx":
         from deepcuts.stages.align.whisperx_aligner import WhisperXAligner
 
@@ -56,7 +60,7 @@ def run_alignment(meta: SongMeta, lyrics: Lyrics, stems: StemSet, cfg: Config) -
     else:
         aligner = get_aligner(cfg.align, resolve_device(cfg.align.device))
     strategy = cfg.align.strategy
-    if strategy != "global" and not lyrics.synced:
+    if strategy not in ("global", "islands") and not lyrics.synced:
         strategy = "global"
     lines, offset = aligner.align(stem, lyrics.lines, meta.language, strategy)
     return Alignment(

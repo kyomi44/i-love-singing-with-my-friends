@@ -1,0 +1,230 @@
+"""Unit tests for the four-stage frontier alignment architecture (pure Python, no torch)."""
+
+import pytest
+
+from deepcuts.models import Line, Word
+from deepcuts.stages.align.coarse import (
+    LineMatch,
+    TimedToken,
+    align_words_to_tokens,
+    estimate_lrc_island_offset,
+    group_into_chunks,
+    match_lines_to_islands,
+)
+from deepcuts.stages.align.islands import (
+    Island,
+    TimelineMap,
+    compute_onset_strength,
+    detect_islands,
+    fuse_activity,
+)
+from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
+from deepcuts.stages.align.qwen3 import map_qwen_tokens, qwen3_language
+
+
+def W(text, start=None, end=None, conf=None):
+    return Word(text=text, start=start, end=end, confidence=conf)
+
+
+def L(text, anchor=None):
+    return Line(words=[W(t) for t in text.split()], anchor=anchor)
+
+
+# ---- Stage 1: Vocal islands & timeline compression -------------------------------------
+
+
+def test_fuse_activity_rejects_bleed_and_keeps_singing_from_vad_or_f0():
+    # 10 frames:
+    # 0-1: loud guitar bleed (high dB, VAD=0, F0=False) -> rejected
+    # 2-4: sustained high vowel (VAD=0.1, F0=True) -> kept via F0
+    # 5-6: unvoiced consonant (VAD=0.9, F0=False) -> kept via VAD
+    # 7-9: silence (-80 dB, even if F0/VAD noisy) -> rejected by energy floor
+    levels = [-15.0] * 7 + [-80.0] * 3
+    vad = [0.05, 0.05, 0.1, 0.1, 0.1, 0.9, 0.9, 0.8, 0.0, 0.0]
+    f0 = [False, False, True, True, True, False, False, True, False, False]
+    act = fuse_activity(levels, vad, f0, hangover=0)
+    assert act == [False, False, True, True, True, True, True, False, False, False]
+
+
+def test_detect_islands_drops_blips_merges_pauses_and_splits_long_runs():
+    fs = 0.02
+    # 10 s track (500 frames):
+    # 0.20-0.26s: 60ms blip -> dropped
+    # 2.00-3.00s + 3.50-4.50s: 0.5s pause -> merged into one island
+    # 8.00-9.00s: separate island after 3.5s instrumental gap
+    n = 500
+    active = [False] * n
+    levels = [-90.0] * n
+    f0 = [False] * n
+    for a, b in [(10, 13), (100, 150), (175, 225), (400, 450)]:
+        for f in range(a, b):
+            active[f] = True
+            levels[f] = -12.0
+            f0[f] = True
+    islands = detect_islands(active, levels, None, f0, fs, min_blip=0.12, merge_gap=1.2, pad=0.1)
+    assert len(islands) == 2
+    assert islands[0].start == pytest.approx(1.9, abs=0.02)
+    assert islands[0].end == pytest.approx(4.6, abs=0.02)
+    assert islands[1].start == pytest.approx(7.9, abs=0.02)
+    assert islands[1].end == pytest.approx(9.1, abs=0.02)
+
+
+def test_timeline_map_compresses_long_intro_and_roundtrips():
+    # 9-minute song with 2:50 intro and two short verses
+    islands = [Island(start=170.0, end=195.0), Island(start=305.0, end=330.0)]
+    tmap = TimelineMap(islands, gap_s=0.4)
+    assert tmap.compressed_duration == pytest.approx(50.4)
+    assert tmap.to_real(5.0) == pytest.approx(175.0)
+    assert tmap.to_real(25.4 + 10.0) == pytest.approx(315.0)
+    assert tmap.to_compressed(315.0) == pytest.approx(35.4)
+
+
+# ---- Stage 2: Coarse structural alignment ----------------------------------------------
+
+
+def test_coarse_match_handles_long_intro_bad_lrc_stamp_and_adlibs():
+    # Modeled directly on Happyness "Weird Little Birthday Girl":
+    # - 2:50 instrumental intro
+    # - Line 1 has a bogus LRC anchor at 0:00, actually sung at 173.7s
+    # - 78-second instrumental break before Verse 2 at 305.4s
+    # - ASR hears intro humming ("ooh") and a backing echo ("yeah")
+    islands = [
+        Island(start=173.0, end=178.0),
+        Island(start=305.0, end=310.0),
+    ]
+    lines = [
+        L("I don't know just when you get down", anchor=0.0),  # bogus 0:00 LRC stamp!
+        L("Morning in your funny little world", anchor=305.0),
+    ]
+    tokens = [
+        TimedToken("ooh", 173.1, 173.4, 0),  # intro ad-lib
+        TimedToken("I", 173.7, 173.9, 0),
+        TimedToken("dont", 173.9, 174.2, 0),
+        TimedToken("know", 174.2, 174.5, 0),
+        TimedToken("just", 174.5, 174.8, 0),
+        TimedToken("when", 174.8, 175.1, 0),
+        TimedToken("you", 175.1, 175.4, 0),
+        TimedToken("get", 175.4, 175.7, 0),
+        TimedToken("down", 175.7, 176.2, 0),
+        TimedToken("yeah", 176.8, 177.2, 0),  # trailing ad-lib
+        TimedToken("morning", 305.4, 306.0, 1),
+        TimedToken("in", 306.0, 306.3, 1),
+        TimedToken("your", 306.3, 306.7, 1),
+        TimedToken("funny", 306.7, 307.2, 1),
+        TimedToken("little", 307.2, 307.8, 1),
+        TimedToken("world", 307.8, 308.6, 1),
+    ]
+    matches, _ = match_lines_to_islands(lines, islands, tokens, duration=540.0)
+    # Line 1 lands at ~173s (NOT 0:00) and Line 2 lands at ~305s.
+    assert 172.5 <= matches[0].start <= 174.0
+    assert matches[0].end <= 178.5
+    assert matches[0].text_sim >= 0.9
+    assert 304.5 <= matches[1].start <= 306.0
+    assert matches[1].island_indices == [1]
+
+    # Chunking keeps them in separate chunks because of the 128s instrumental gap.
+    chunks = group_into_chunks(matches)
+    assert len(chunks) == 2
+    assert chunks[0].line_indices == [0]
+    assert chunks[1].line_indices == [1]
+
+
+def test_coarse_dp_keeps_repeated_choruses_monotonic():
+    words = ["stay", "with", "me", "stay", "with", "me"]
+    tokens = [
+        TimedToken("stay", 10.0, 10.5, 0),
+        TimedToken("with", 10.5, 11.0, 0),
+        TimedToken("me", 11.0, 11.5, 0),
+        TimedToken("stay", 90.0, 90.5, 1),
+        TimedToken("with", 90.5, 91.0, 1),
+        TimedToken("me", 91.0, 91.5, 1),
+    ]
+    hits = align_words_to_tokens(words, tokens)
+    assert [h[0] for h in hits if h is not None] == [0, 1, 2, 3, 4, 5]
+
+
+def test_estimate_lrc_island_offset_ignores_outlier_stamp():
+    islands = [
+        Island(start=102.0, end=110.0),
+        Island(start=122.0, end=130.0),
+        Island(start=142.0, end=150.0),
+    ]
+    # True shift is +2.5s; first anchor is a bogus 0:00 stamp.
+    anchors = [0.0, 100.0, 120.0, 140.0]
+    shift = estimate_lrc_island_offset(anchors, islands)
+    assert 2.0 <= shift <= 4.0
+
+
+def test_no_asr_unsynced_fallback_skips_long_intro():
+    islands = [Island(start=170.0, end=180.0)]
+    lines = [L("hello world"), L("goodbye moon")]
+    matches, offset = match_lines_to_islands(lines, islands, tokens=None, duration=200.0)
+    assert offset is None
+    assert matches[0].start >= 169.0
+    assert matches[1].end <= 181.0
+
+
+# ---- Stage 3: Qwen3 token mapping (English + CJK) --------------------------------------
+
+
+def test_map_qwen_tokens_english_and_cjk():
+    en = [W("Weird"), W("little"), W("birthday")]
+    map_qwen_tokens(en, [("Weird", 0.2, 0.6), ("little", 0.6, 1.0), ("birthday", 1.0, 1.7)], 100.0)
+    assert (en[0].start, en[0].end) == (100.2, 100.6)
+    assert (en[2].start, en[2].end) == (101.0, 101.7)
+
+    # CJK: aligner returns per-character timestamps, mapped back to multi-char words
+    ja = [W("東京"), W("タワー")]
+    char_items = [
+        ("東", 0.0, 0.2),
+        ("京", 0.2, 0.5),
+        ("タ", 0.5, 0.7),
+        ("ワ", 0.7, 0.9),
+        ("ー", 0.9, 1.2),
+    ]
+    map_qwen_tokens(ja, char_items, offset=10.0)
+    assert (ja[0].start, ja[0].end) == (10.0, 10.5)
+    assert (ja[1].start, ja[1].end) == (10.5, 11.2)
+    assert qwen3_language("jpn") == "Japanese"
+    assert qwen3_language("eng") == "English"
+
+
+# ---- Stage 4: F0 voicing fit, onset snapping, calibrated confidence --------------------
+
+
+def test_fit_to_voicing_stops_when_f0_drops_even_with_reverb_tail():
+    fs = 0.02
+    # 0..1.0s: active=True (reverb tail lasts until 1.0s), but F0 stops at 0.50s
+    active = [True] * 50 + [False] * 50
+    f0 = [True] * 25 + [False] * 75
+    lines = [Line(words=[W("held", 0.1, 0.2, 0.8)])]
+    fit_to_voicing(lines, active, f0, fs, has_f0=True)
+    # Extends to 0.50s (where F0 ends), NOT 1.00s (where reverb tail ends).
+    assert lines[0].words[0].end == pytest.approx(0.50, abs=fs)
+
+
+def test_snap_to_onsets_pulls_late_word_start_to_vocal_attack():
+    fs = 0.02
+    # Sharp energy onset at frame 50 (1.00s); aligner placed word start 40ms late at 1.04s
+    levels = [-70.0] * 50 + [-10.0] * 50
+    active = [False] * 50 + [True] * 50
+    onsets = compute_onset_strength(levels)
+    lines = [Line(words=[W("sing", 1.04, 1.50, 0.85)])]
+    snap_to_onsets(lines, onsets, active, fs, max_shift=0.06)
+    assert lines[0].words[0].start == pytest.approx(1.00, abs=fs)
+
+
+def test_calibrate_confidence_penalizes_silence_and_rewards_agreement():
+    fs = 0.02
+    active = [False] * 50 + [True] * 50  # 0..1s silent, 1..2s singing
+    lines = [
+        Line(words=[W("ghost", 0.1, 0.6, 0.97)]),  # raw CTC claimed 97% in silence!
+        Line(words=[W("real", 1.1, 1.6, 0.85)]),
+    ]
+    matches = [
+        LineMatch(line_idx=0, start=0.0, end=0.8, text_sim=0.0),
+        LineMatch(line_idx=1, start=1.0, end=1.8, text_sim=1.0),
+    ]
+    calibrate_confidence(lines, matches, active, active, fs, has_f0=True)
+    assert lines[0].words[0].confidence == 0.0
+    assert lines[1].words[0].confidence >= 0.8

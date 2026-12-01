@@ -137,8 +137,8 @@ def make(
     language: Annotated[str | None, typer.Option(help="ISO 639-3, e.g. eng, fra, jpn.")] = None,
     backing: Annotated[str | None, typer.Option(help="keep | remove backing vocals.")] = None,
     separator: Annotated[str | None, typer.Option(help="local | mvsep")] = None,
-    aligner: Annotated[str | None, typer.Option(help="ctc | whisperx")] = None,
-    stem: Annotated[str | None, typer.Option(help="Align against: vocals | lead")] = None,
+    aligner: Annotated[str | None, typer.Option(help="qwen3 | ctc | whisperx")] = None,
+    stem: Annotated[str | None, typer.Option(help="Align against: lead | vocals")] = None,
     diarize: Annotated[
         bool | None, typer.Option("--diarize/--no-diarize", help="Detect duet parts.")
     ] = None,
@@ -219,9 +219,9 @@ def separate(
 @app.command()
 def align(
     song: SongArg,
-    aligner: Annotated[str | None, typer.Option(help="ctc | whisperx")] = None,
-    stem: Annotated[str | None, typer.Option(help="vocals | lead")] = None,
-    strategy: Annotated[str | None, typer.Option(help="auto | global | anchored")] = None,
+    aligner: Annotated[str | None, typer.Option(help="qwen3 | ctc | whisperx")] = None,
+    stem: Annotated[str | None, typer.Option(help="lead | vocals")] = None,
+    strategy: Annotated[str | None, typer.Option(help="islands | auto | global | anchored")] = None,
     compute: ComputeOpt = None,
     force: ForceOpt = [],
     config: ConfigOpt = None,

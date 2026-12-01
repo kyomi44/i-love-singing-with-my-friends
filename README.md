@@ -10,7 +10,7 @@ deepcuts make "~/Music/Broadcast - Pendulum.flac"
 ✓ ingest    Broadcast — Pendulum (232s)
 ✓ lyrics    41 lines from lrclib:123456 (synced)
 ✓ separate  vocals_mel_band_roformer.ckpt, mel_band_roformer_karaoke_becruily.ckpt
-✓ align     ctc/auto, LRC was +1.32s off your audio (corrected)
+✓ align     ctc/islands, LRC was +1.32s off your audio (corrected)
 ✓ render    Broadcast - Pendulum (karaoke).mp4
 ```
 
@@ -18,11 +18,11 @@ deepcuts make "~/Music/Broadcast - Pendulum.flac"
 
 Most bad karaoke timing comes from someone tapping along by hand, or from line-level LRC files timed against a different master than the one playing. deepcuts does it differently:
 
-1. **Separate first.** A RoFormer model isolates the vocals, so the aligner hears the singer instead of the band.
-2. **Align, don't transcribe.** The lyrics are already known, so the only question is *when* each word is sung. Forced alignment (MMS CTC, about 1,100 languages) answers that. It never invents lyrics the way speech-to-text does on singing.
-3. **Treat synced lyrics as hints, not truth.** The `auto` strategy aligns the whole song first, measures how far off the LRC file is from *your* audio, corrects for it, and then refines each line inside a tight window. The result from either pass is kept per line, whichever the aligner is more confident in.
-4. **Tidy up for the eye.** Monotonic timings, no flicker between words, no first word that soaks up 8 seconds of intro.
-5. **Flag what it isn't sure about.** Low-confidence lines are listed after every run. You fix them by ear in a browser editor and re-render in seconds, with no ML re-run.
+1. **Separate first.** A RoFormer model isolates the lead vocals from the band and backing harmonies, so the aligner hears the lead singer instead of guitars or echoes.
+2. **Strip out long instrumentals before aligning.** The default `islands` strategy fuses stem energy, neural VAD (Silero VAD), and vocal pitch voicing (SwiftF0) to find the contiguous *vocal islands* where someone is actually singing. Long intros and solos disappear before alignment runs.
+3. **Match structure first, then align words.** Fast ASR (`faster-whisper`) runs *only* on the vocal islands and matches your known lyrics with monotonic sequence alignment—treating LRC timestamps as soft hints, not ground truth, so bad LRC stamps or different masters can't derail it. Each bounded singing chunk is then force-aligned with **`Qwen3-ForcedAligner-0.6B`** (`--aligner qwen3`, trained on singing + BGM, Apache 2.0, native CJK) or **MMS CTC** (`--aligner ctc`, ~1,100 languages).
+4. **Lock highlights to the voice.** Word starts snap to vocal onsets (±60 ms), sustained notes hold only while vocal $F_0$ stays voiced (stopping cleanly before reverb tails), and breaths pause the wipe instead of dragging.
+5. **Flag what it isn't sure about.** Confidence combines aligner score, vocal voicing coverage, and coarse ASR agreement. Low-confidence lines are listed after every run so you can fix them by ear in a browser editor and re-render in seconds, with no ML re-run.
 
 > "Diarization" (who is singing when) is a different problem from timing. deepcuts uses it only for **duets**, to colour lines by singer. Timing comes from forced alignment.
 
@@ -47,6 +47,8 @@ brew install ffmpeg            # or: sudo apt install ffmpeg
 # 2. install (Python 3.11–3.13)
 git clone <this repo> deepcuts && cd deepcuts
 uv sync --extra separate --extra align
+#   Frontier alignment stack (Qwen3-ForcedAligner + Silero VAD + SwiftF0 + faster-whisper):
+#   uv sync --extra separate --extra align-qwen
 #   NVIDIA GPU: also  uv pip install "audio-separator[gpu]"   (separation is ~20x faster)
 
 # 3. check everything
@@ -185,7 +187,7 @@ src/deepcuts/
     ingest.py         file/URL -> audio.wav + meta.json
     lyrics/           LRCLIB client, LRC parser/writer, ASR fallback
     separate/         audio-separator (local) and MVSEP (remote) backends
-    align/            CTC (default) + WhisperX aligners, anchor/offset logic, post-processing
+    align/            vocal islands (VAD+F0), coarse ASR match, Qwen3/CTC/WhisperX aligners, F0 polish
     diarize.py        pyannote turns -> singer per line
     render/           layout, ASS karaoke, ffmpeg video
   serve.py web/       browser timing editor
@@ -200,24 +202,26 @@ uv sync --extra dev && uv run pytest && uv run ruff check
 
 ## Prior art and credits
 
-- **[karaoke-gen](https://github.com/nomadkaraoke/karaoke-gen)** by Nomad Karaoke is a mature end-to-end pipeline with a similar goal, and well worth trying. deepcuts takes a different, lyrics-first approach (forced alignment of known lyrics, LRC offset correction, a by-ear editor) and aims to stay small and hackable.
+- **[karaoke-gen](https://github.com/nomadkaraoke/karaoke-gen)** by Nomad Karaoke is a mature end-to-end pipeline with a similar goal, and well worth trying. deepcuts takes a different, lyrics-first approach (vocal-island forced alignment of known lyrics, coarse structural matching, a by-ear editor) and aims to stay small and hackable.
 - [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator): separation models and runtime
-- [ctc-forced-aligner](https://github.com/MahmoudAshraf97/ctc-forced-aligner): MMS forced alignment
+- [Qwen3-ForcedAligner](https://github.com/QwenLM/Qwen3-ASR): singing-capable audio-language forced alignment (Apache 2.0)
+- [ctc-forced-aligner](https://github.com/MahmoudAshraf97/ctc-forced-aligner): MMS forced alignment (~1,100 languages)
+- [Silero VAD](https://github.com/snakers4/silero-vad), [SwiftF0](https://github.com/lars76/swift-f0), [faster-whisper](https://github.com/SYSTRAN/faster-whisper): vocal-island detection and coarse island ASR
 - [LRCLIB](https://lrclib.net): community synced lyrics
 - [pyannote.audio](https://github.com/pyannote/pyannote-audio), [WhisperX](https://github.com/m-bain/whisperX), [MVSEP](https://mvsep.com)
 
 ## Licences and fair play
 
-The code is MIT. Model weights carry their own licences. Notably, the default MMS aligner checkpoint is **CC BY-NC 4.0**: fine for singing with friends, not for a commercial product. Use audio you own, and keep the karaoke versions for private use.
+The code is MIT. Model weights carry their own licences. Notably, the MMS aligner checkpoint is **CC BY-NC 4.0** (fine for singing with friends, not for a commercial product), whereas `Qwen3-ForcedAligner-0.6B` is **Apache 2.0**. Use audio you own, and keep the karaoke versions for private use.
 
 ## Roadmap
 
 - [ ] Party mode: queue + full-screen player for the TV, phones as remotes (the editor's renderer is most of it)
 - [ ] Key/pitch shift per singer (rubberband) without re-separating
 - [ ] Syllable-level wipes for melismas (split words across sung notes using pitch onsets)
-- [ ] ASR cross-check that flags lines where the fetched lyrics don't match what's sung
+- [x] ASR cross-check that flags lines where the fetched lyrics don't match what's sung (Stage 2 coarse island ASR + calibrated confidence)
 - [ ] Batch mode over a folder or playlist; CDG+MP3 export for hardware machines
-- [ ] Japanese/Chinese lyrics: the aligner switches to per-character output there, and the mapping back to lyric "words" isn't written yet (lines fall back to interpolated timing)
+- [x] Japanese/Chinese lyrics: supported natively via `--aligner qwen3` (per-character span mapping back to lyric words)
 
 ## Status
 

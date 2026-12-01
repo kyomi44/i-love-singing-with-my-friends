@@ -86,27 +86,32 @@ class Worker:
     @modal.method()
     def align(
         self, stem_flac: bytes, lines: list[dict], language: str, strategy: str, align_cfg: dict
-    ) -> tuple[list[dict], float | None]:
+    ) -> dict:
+        """-> {"lines": [...], "offset": float | None, "log": [deepcuts INFO messages]}"""
         from deepcuts import audio
         from deepcuts.config import AlignConfig
         from deepcuts.models import Line
         from deepcuts.stages.align import get_aligner
 
         cfg = AlignConfig.model_validate(align_cfg)
-        key = (cfg.aligner, cfg.ctc_model)
+        key = (cfg.aligner, cfg.ctc_model, cfg.qwen3_model)
         aligner = self._aligners.get(key)
         if aligner is None:
             aligner = self._aligners[key] = get_aligner(cfg, "cuda")
             models.commit()
         aligner.cfg = cfg  # windows / batch size may differ between calls
-        with tempfile.TemporaryDirectory() as td:
+        with _captured_logs() as notes, tempfile.TemporaryDirectory() as td:
             src = Path(td) / "stem.flac"
             src.write_bytes(stem_flac)
             wav = audio.to_wav(src, Path(td) / "stem.wav")
             out, offset = aligner.align(
                 wav, [Line.model_validate(x) for x in lines], language, strategy
             )
-        return [line.model_dump(mode="json") for line in out], offset
+        return {
+            "lines": [line.model_dump(mode="json") for line in out],
+            "offset": offset,
+            "log": notes,
+        }
 
 
 @contextlib.contextmanager

@@ -79,21 +79,40 @@ class LyricsConfig(BaseModel):
 
 
 class AlignConfig(BaseModel):
-    aligner: Literal["ctc", "whisperx"] = "ctc"
-    stem: Literal["vocals", "lead"] = "vocals"
-    """Which stem to align against. 'vocals' includes backing parts that lyrics usually list."""
-    strategy: Literal["auto", "global", "anchored"] = "auto"
-    """auto: global pass -> estimate LRC offset -> per-line anchored refinement -> keep the best."""
+    aligner: Literal["qwen3", "ctc", "whisperx"] = "ctc"
+    stem: Literal["vocals", "lead"] = "lead"
+    """Which stem to align against. 'lead' avoids backing vocals/echoes stealing words (falls back
+    to 'vocals' if no lead stem exists)."""
+    strategy: Literal["islands", "auto", "global", "anchored"] = "islands"
+    """islands: vocal-island VAD+F0 segmentation -> coarse ASR structural match -> fine chunk
+    alignment -> F0/onset polishing. Legacy strategies: auto | global | anchored."""
     device: str = "auto"
     batch_size: int = 8
     ctc_model: str | None = None
     """HF model id for ctc-forced-aligner. None = MahmoudAshraf/mms-300m-1130-forced-aligner."""
-    window_pad_before: float = 0.6
-    window_pad_after: float = 1.0
+    qwen3_model: str | None = None
+    """HF model id for Qwen3-ForcedAligner. None = Qwen/Qwen3-ForcedAligner-0.6B."""
+    use_vad: bool = True
+    """Use Silero VAD (when installed) alongside energy to reject instrumental bleed."""
+    use_f0: bool = True
+    """Use SwiftF0 vocal pitch voicing (when installed) for island detection and note holds."""
+    coarse_asr: bool = True
+    """Run fast ASR on vocal islands only to match lines structurally before fine alignment."""
+    coarse_asr_model: str = "large-v3-turbo"
+    island_merge_gap: float = 1.2
+    """Merge vocal runs separated by at most this many seconds into one singing island."""
+    island_min_dur: float = 0.25
+    """Drop isolated vocal blips shorter than this many seconds."""
+    island_pad: float = 0.15
+    """Symmetric edge padding (seconds) added around each vocal island."""
+    onset_snap_ms: int = 60
+    """Snap word starts toward the nearest strong vocal onset within +/- this many ms (0 = off)."""
+    window_pad_before: float = 0.5
+    window_pad_after: float = 0.8
     min_word_dur: float = 0.08
     max_word_dur: float = 6.0
-    gap_close: float = 0.35
-    """Gaps shorter than this between words in a line are closed so the wipe never stutters."""
+    gap_close: float = 0.15
+    """Gaps shorter than this between words in a line are closed; longer breaths pause the wipe."""
     low_confidence: float = 0.35
     """Lines whose mean word confidence is below this are flagged in `report` and the editor."""
     low_word_confidence: float = 0.2
@@ -102,9 +121,9 @@ class AlignConfig(BaseModel):
     0.01-0.19, while cleanly aligned lines never had a word below 0.29."""
     silence_rel_db: float | None = 35.0
     """Vocal activity = within this many dB of the stem's loud level. Word ends are stretched
-    through active audio (held notes) but never into silence. None = keep raw CTC spans."""
-    silence_hangover: float = 0.2
-    """Seconds of grace around vocal activity, so soft onsets and consonant tails still fit."""
+    through active audio (held notes) but never into silence. None = keep raw spans."""
+    silence_hangover: float = 0.08
+    """Seconds of grace around vocal activity, kept tight so reverb tails don't drag highlights."""
 
 
 class DiarizeConfig(BaseModel):
