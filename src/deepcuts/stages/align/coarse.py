@@ -546,9 +546,9 @@ def transcribe_islands(
         log.debug("faster-whisper not installed; skipping coarse island ASR")
         return []
 
-    from deepcuts.lang import to_iso639_1
+    from deepcuts.lang import to_iso1
 
-    lang2 = to_iso639_1(language)
+    lang2 = to_iso1(language)
     compute_type = "float16" if device == "cuda" else "int8"
     fw_device = "cuda" if device == "cuda" else "cpu"
     try:
