@@ -32,6 +32,10 @@ class SeparationConfig(BaseModel):
     """Step 2: vocals -> lead + backing. Tried in order until one loads."""
     backing: Literal["keep", "remove"] = "keep"
     """keep = harmonies/backing vocals stay in the karaoke track (how real karaoke tracks sound)."""
+    auto_remove_leaking_backing: bool = True
+    """When backing='keep', automatically fall back to clean instrumental.wav if the karaoke
+    lead/backing splitter routed main lead vocals into backing.wav (common on reverby/double-tracked
+    indie tracks)."""
     model_dir: Path = Path("~/.cache/deepcuts/models")
     overlap: int | None = 2
     """RoFormer chunk overlap. None = each model's own default, which is 8 for the becruily

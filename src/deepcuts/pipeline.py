@@ -185,10 +185,27 @@ class Pipeline:
                 self.console.print(f"[dim]·[/] {slot:<9} removed the song's own {slot} file")
 
     def render(self, song: SongDir, stems: StemSet | None = None) -> dict[str, Path]:
+        import shutil
+
+        from deepcuts.evals import check_stem_leakage
         from deepcuts.stages.media import background_file, ensure_cover
         from deepcuts.stages.render import output_paths, run_render
 
         stems = stems or song.load_stems()
+        if (
+            self.cfg.separation.backing == "keep"
+            and self.cfg.separation.auto_remove_leaking_backing
+            and stems.lead is not None
+            and stems.backing is not None
+            and song.alignment_path.exists()
+        ):
+            leaks = check_stem_leakage(stems, song.load_alignment().lines)
+            if leaks:
+                self.console.print(
+                    f"[yellow]![/] stems     lead vocals routed to backing on {len(leaks)} "
+                    "line(s); using clean instrumental.wav"
+                )
+                shutil.copy2(stems.instrumental, stems.karaoke)
         rc = self.cfg.render
         cover = (
             ensure_cover(song)
