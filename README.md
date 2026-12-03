@@ -100,14 +100,17 @@ Big lyrics are drawn with block characters, since a program can't change the ter
 
 The lyrics follow the audio's own sample clock, so they can't drift from the music. Cover art is drawn in full colour on terminals with truecolor (iTerm2, Ghostty, WezTerm, kitty), and in 256 colours elsewhere (macOS Terminal). It reads `out/timing.json`, so re-render older songs once (`deepcuts render <song> --no-video`) to add the layout data it needs.
 
-## Fixing timing by ear
+## Fixing timing by ear & regression evals
 
 ```bash
-deepcuts report "french disko"     # which lines the aligner was unsure about
+deepcuts report "french disko"     # low-confidence lines + split/crammed/stem-leakage health checks
+deepcuts eval                      # run golden regression specs in evals/golden/ against your library
 deepcuts serve  "french disko"     # opens the timing editor in your browser
 deepcuts nudge  "french disko" --ms -120            # or shift the whole song
 deepcuts nudge  "french disko" --ms 80 --line 12    # ...or a single line
 ```
+
+`deepcuts report` also runs automatic alignment and stem-separation health checks (`split_line`, `crammed_line`, `runaway_word`, and `lead_in_backing` when the karaoke splitter routes double-tracked lead vocals into `backing.wav`, flagging tracks where `--backing remove` gives a cleaner karaoke mix).
 
 The editor plays the karaoke track with the same two-row layout as the video. Low-confidence lines get a red dot.
 
@@ -164,8 +167,9 @@ uv run --with whisperx deepcuts make song.flac --asr    # or a throwaway overlay
 ## Outputs (`<song>/out/`)
 
 - `<song> (karaoke).mp4`: 1080p H.264 over a colour, image or looping video (see below), optional `--guide-vocals 0.15`
-- **Intro and background media**: each can be an image *or* a video, in any combination.
-  - The intro (`--cover FILE`) opens the video with the title underneath, then fades into the lyrics just before the first line's countdown. Without one, the art embedded in the audio file is used. Turn it off with `render.cover_intro = false`.
+- **Intro, instrumentals, and background media**: each media slot can be an image *or* a video, in any combination.
+  - The intro (`--cover FILE`) opens the video with the title underneath for a fixed duration (`render.title_duration = 6.0` s, shortened if lyrics start sooner). Without one, the art embedded in the audio file is used. Turn it off with `render.cover_intro = false`.
+  - Any instrumental break longer than `render.instrumental_gap` (`10.0` s by default, including long intros after the title card) displays an `Instrumental` overlay that fills left-to-right with the highlight colour (`\kf`) as the next lyrics approach.
   - The background (`--background FILE`) sits behind the lyrics for the whole song. Videos loop, their own audio is ignored, and everything is dimmed by `render.background_dim`. `--background cover` uses the cover art, blurred, and `--background '#hex'` a plain colour.
   - Files are saved in the song folder as `cover.*` / `background.*` (you can also drop them there yourself), so re-renders, including from the editor, keep them.
 - `lyrics.ass`: the karaoke subtitles (`\kf` wipes), playable over the stems in mpv/VLC
@@ -180,8 +184,9 @@ Copy `deepcuts.example.toml` to `./deepcuts.toml` or `~/.config/deepcuts/config.
 
 ```
 src/deepcuts/
-  cli.py              typer CLI (make, lyrics, separate, align, diarize, render, serve, nudge, report, ls, doctor)
+  cli.py              typer CLI (make, lyrics, separate, align, diarize, render, serve, nudge, report, eval, ls, doctor)
   pipeline.py         stage orchestration + caching
+  evals.py            alignment & stem-leakage health checks + golden regression runner
   config.py models.py workspace.py audio.py text.py
   stages/
     ingest.py         file/URL -> audio.wav + meta.json
@@ -191,6 +196,7 @@ src/deepcuts/
     diarize.py        pyannote turns -> singer per line
     render/           layout, ASS karaoke, ffmpeg video
   serve.py web/       browser timing editor
+evals/golden/         golden regression specs for real tracks (no audio committed)
 tests/                pure-logic tests + an ffmpeg render smoke test
 docs/ARCHITECTURE.md  stage contracts and design notes
 CLAUDE.md             context for Claude Code sessions (decisions, gotchas, next steps)
