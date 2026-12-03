@@ -368,9 +368,11 @@ def _match_without_asr(
         offset = estimate_lrc_island_offset(anchors, islands)
         shifted = [a + offset for a in anchors]
         out: list[LineMatch] = []
+        max_line_span = 20.0
         for i, s in enumerate(shifted):
             nxt = shifted[i + 1] if i + 1 < len(shifted) else min(duration, s + 15.0)
-            end = (lines[i].anchor_end + offset) if lines[i].anchor_end is not None else nxt  # type: ignore[operator]
+            has_end = lines[i].anchor_end is not None
+            end = (lines[i].anchor_end + offset) if has_end else nxt  # type: ignore[operator]
             ws = max(0.0, s - pad_before)
             we = min(duration, max(end, s + 0.5) + pad_after)
             # Snap to overlapping islands; if the anchor landed in silence (e.g. bad 0:00 stamp),
@@ -378,6 +380,28 @@ def _match_without_asr(
             overlapping = [
                 idx for idx, isl in enumerate(islands) if isl.end > ws and isl.start < we
             ]
+            # An oversized single-line window (> 20 s) usually means a bogus early LRC stamp
+            # (e.g. 0:00 for a 2:53 entrance) or a long instrumental after the line.
+            if len(overlapping) > 1 and (we - ws) > max_line_span:
+                near_start = [idx for idx in overlapping if islands[idx].start <= s + max_line_span]
+                if near_start and not (
+                    has_end and islands[near_start[0]].start - s > max_line_span
+                ):
+                    # Keep islands near the line's anchor (ignore later instrumental blips).
+                    overlapping = near_start
+                else:
+                    # Bogus early start with a real anchor_end/nxt: keep the last island before end.
+                    last = overlapping[-1]
+                    overlapping = [
+                        idx for idx in overlapping if islands[last].start - islands[idx].end <= 3.0
+                    ]
+            # Don't let an open-ended line window steal the next line's island.
+            if not has_end and i + 1 < len(shifted) and len(overlapping) > 1:
+                before_nxt = [idx for idx in overlapping if islands[idx].start < nxt - 0.5]
+                if before_nxt:
+                    overlapping = before_nxt
+                    we = min(we, nxt - 0.1)
+
             if not overlapping:
                 prev_end = out[-1].end if out else 0.0
                 cand = [idx for idx, isl in enumerate(islands) if isl.end > prev_end]

@@ -165,7 +165,12 @@ class RenderConfig(BaseModel):
     hold: float = 0.4
     countdown_gap: float = 6.0
     """Show a 3-2-1 countdown before lines that follow a gap at least this long."""
+    instrumental_gap: float = 10.0
+    """Show an 'Instrumental' card during breaks at least this many seconds long (0 = off)."""
+    instrumental_label: str = "Instrumental"
     title_card: bool = True
+    title_duration: float = 6.0
+    """Fixed duration (seconds) for the opening cover/title card (shortened if lyrics start sooner)."""
     highlight_lead_ms: int = 0
     """Start every wipe this many ms early. Some singers like ~50-100 ms of warning."""
     guide_vocals: float = 0.0

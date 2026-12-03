@@ -110,8 +110,9 @@ class CtcAligner:
         # Pad/trim active mask to exact emissions frame count.
         n_em = int(emissions.shape[0])
         active = (feats.active + [False] * max(0, n_em - len(feats.active)))[:n_em]
-        if any(active):
-            emissions = self._mask_silence(emissions, active)
+        self._active = active if any(active) else None
+        if self._active is not None:
+            emissions = self._mask_silence(emissions, self._active)
 
         islands = detect_islands(
             feats.active,
@@ -163,6 +164,7 @@ class CtcAligner:
                     m = matches[li]
                     self._align_words(emissions, out[li].words, m.start, m.end, language, "edges")
 
+        self._recompact(emissions, out, language, duration)
         fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
         snap_to_onsets(
             out,

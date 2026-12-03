@@ -164,6 +164,34 @@ def test_no_asr_unsynced_fallback_skips_long_intro():
     assert matches[1].end <= 181.0
 
 
+def test_no_asr_synced_skips_bleed_blip_under_bogus_zero_anchor():
+    # Reproduces Happyness Line 1 (anchor=0.08, anchor_end=178.33) with a bleed blip at 126.5s
+    # and the real singing island at 173.5-177.0s, plus Line 10/11 separation.
+    islands = [
+        Island(start=126.5, end=127.0),  # bleed blip during 2:50 intro
+        Island(start=173.5, end=177.0),  # real Line 1
+        Island(start=290.5, end=294.0),  # Line 10
+        Island(start=297.4, end=301.5),  # Line 11
+    ]
+    line1 = Line(
+        words=[W(t) for t in ["I", "don't", "know", "just", "when", "you", "get", "down"]],
+        anchor=0.08,
+        anchor_end=178.33,
+    )
+    line10 = Line(words=[W(t) for t in ["Somethings", "have", "more"]], anchor=290.62)
+    line11 = Line(
+        words=[W(t) for t in ["An", "evening", "in", "an", "iron", "maiden"]],
+        anchor=297.47,
+        anchor_end=302.2,
+    )
+    matches, _ = match_lines_to_islands(
+        [line1, line10, line11], islands, tokens=None, duration=537.0
+    )
+    assert matches[0].start >= 173.0 and matches[0].island_indices == [1]
+    assert matches[1].island_indices == [2] and matches[1].end < 297.4
+    assert matches[2].island_indices == [3] and matches[2].start >= 297.0
+
+
 # ---- Stage 3: Qwen3 token mapping (English + CJK) --------------------------------------
 
 

@@ -134,15 +134,35 @@ def _lines_starting_at(t):
     return [Line(words=[Word(text="hello", start=t, end=t + 0.5, confidence=0.9)])]
 
 
-def test_intro_end_stops_before_the_first_countdown():
+def test_intro_end_locked_to_title_duration_and_stops_before_countdown():
     from deepcuts.stages.render.ass import intro_end
 
-    cfg = RenderConfig()  # lead_in 1.2: the first line appears 1.2 s early
-    # first line at 12.88 s (Salem Sisters): countdown from 9.88, so the cover is gone by 9.68
-    assert intro_end(_lines_starting_at(12.88), cfg) == pytest.approx(9.68)
+    cfg = RenderConfig()  # title_duration = 6.0, lead_in = 1.2
+    # long intro (173 s or 12.88 s): locked to title_duration (6.0 s)
+    assert intro_end(_lines_starting_at(173.6), cfg) == pytest.approx(6.0)
+    assert intro_end(_lines_starting_at(12.88), cfg) == pytest.approx(6.0)
+    # shorter intro (7.0 s): countdown starts at 4.0 s, so cover ends at 3.8 s
+    assert intro_end(_lines_starting_at(7.0), cfg) == pytest.approx(3.8)
     # first line at 3.5 s: no countdown; the line appears at 2.3, too soon for an intro
     assert intro_end(_lines_starting_at(3.5), cfg) is None
     assert intro_end([], cfg) is None
+
+
+def test_instrumental_breaks_for_gaps_over_10s():
+    from deepcuts.stages.render.ass import instrumental_breaks
+
+    cfg = RenderConfig()  # title_duration = 6.0, instrumental_gap = 10.0
+    lines = [
+        Line(words=[Word(text="first", start=30.0, end=33.0)]),
+        Line(words=[Word(text="soon", start=38.0, end=41.0)]),  # 5s gap -> no instrumental
+        Line(words=[Word(text="later", start=70.0, end=73.0)]),  # 29s gap -> instrumental
+    ]
+    breaks = instrumental_breaks(lines, cfg, intro=6.0)
+    assert len(breaks) == 2
+    assert breaks[0][0] == pytest.approx(6.4) and breaks[0][1] == pytest.approx(26.6)
+    assert breaks[1][0] == pytest.approx(41.8) and breaks[1][1] == pytest.approx(66.6)
+    ass = build_ass(lines, META, cfg, intro=6.0)
+    assert ass.count(",Instrumental,") == 2 and "Instrumental" in ass
 
 
 def test_build_ass_puts_title_under_the_cover_during_the_intro():

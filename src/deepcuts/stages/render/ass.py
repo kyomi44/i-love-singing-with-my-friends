@@ -92,20 +92,62 @@ def _timeline(lines: list[Line], cfg: RenderConfig):
 
 
 def intro_end(lines: list[Line], cfg: RenderConfig) -> float | None:
-    """When the cover intro has fully faded out, or None if the intro is too short to show.
+    """When the cover/title intro has fully faded out, or None if the intro is too short to show.
 
-    It ends before the first line appears, and before the first line's 3-2-1 countdown (which
-    sits where the cover is), with a 0.2 s breath in between.
+    Locked to `cfg.title_duration` so long instrumentals never keep the cover stuck on screen,
+    while still ending before the first line and its 3-2-1 countdown (with a 0.2 s breath).
     """
     _, spans, sched = _timeline(lines, cfg)
     if not spans:
         return None
     s0 = spans[0][0]
-    end = sched.appear[0]
+    limit = sched.appear[0]
     if s0 >= 4.0:  # build_ass gives the first line a countdown from s0 - 3
-        end = min(end, s0 - 3.0)
-    end -= 0.2
+        limit = min(limit, s0 - 3.0)
+    limit -= 0.2
+    end = min(limit, cfg.title_duration)
     return end if end >= MIN_INTRO else None
+
+
+def instrumental_breaks(
+    lines: list[Line], cfg: RenderConfig, intro: float | None = None
+) -> list[tuple[float, float]]:
+    """(start, end) windows for an 'Instrumental' overlay during gaps >= cfg.instrumental_gap."""
+    if cfg.instrumental_gap <= 0:
+        return []
+    _, spans, sched = _timeline(lines, cfg)
+    if not spans:
+        return []
+
+    out: list[tuple[float, float]] = []
+
+    # Opening instrumental after the title card / cover intro, before the first line.
+    if intro is not None:
+        intro_finish = intro
+    elif cfg.title_card:
+        intro_finish = min(spans[0][0] - cfg.lead_in - 0.3, cfg.title_duration)
+        intro_finish = intro_finish if intro_finish > 1.8 else 0.0
+    else:
+        intro_finish = 0.0
+
+    if spans[0][0] - intro_finish >= cfg.instrumental_gap:
+        dots0 = countdown_dots(0, spans, sched, cfg)
+        g_start = intro_finish + 0.4
+        g_end = (dots0[0][0] - 0.4) if dots0 else (sched.appear[0] - 0.4)
+        if g_end - g_start >= 2.0:
+            out.append((g_start, g_end))
+
+    # Mid-song instrumentals between consecutive lines.
+    for i in range(1, len(spans)):
+        if spans[i][0] - spans[i - 1][1] < cfg.instrumental_gap:
+            continue
+        dots = countdown_dots(i, spans, sched, cfg)
+        g_start = sched.disappear[i - 1] + 0.4
+        g_end = (dots[0][0] - 0.4) if dots else (sched.appear[i] - 0.4)
+        if g_end - g_start >= 2.0:
+            out.append((g_start, g_end))
+
+    return out
 
 
 def countdown_dots(i: int, spans, sched, cfg: RenderConfig) -> list[tuple[float, int]]:
@@ -166,6 +208,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Lyrics,{cfg.font},{fs},{style_color(cfg.sung_color)},{style_color(cfg.unsung_color)},{style_color(cfg.outline_color)},&H80000000,{bold},0,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
 Style: Title,{cfg.font},{round(fs * 1.25)},{style_color(cfg.unsung_color)},{style_color(cfg.unsung_color)},{style_color(cfg.outline_color)},&H80000000,-1,0,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
 Style: Countdown,{cfg.font},{round(fs * 0.8)},{style_color(cfg.sung_color)},{style_color(cfg.sung_color)},{style_color(cfg.outline_color)},&H80000000,-1,0,0,0,100,100,0,0,1,{cfg.outline},0,5,40,40,40,1
+Style: Instrumental,{cfg.font},{round(fs * 0.85)},{style_color(cfg.unsung_color, alpha=96)},{style_color(cfg.unsung_color, alpha=96)},{style_color(cfg.outline_color)},&H80000000,0,-1,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -189,7 +232,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
         )
     elif cfg.title_card and spans:
-        end = min(spans[0][0] - cfg.lead_in - 0.3, 6.5)
+        end = min(spans[0][0] - cfg.lead_in - 0.3, cfg.title_duration)
         if end > 1.8:
             pos_t, pos_a = (
                 f"\\pos({W // 2},{round(H * 0.43)})",
@@ -206,6 +249,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     f"{{\\an5{pos_a}\\fs{round(fs * 0.7)}\\fad(400,400)}}{escape(meta.artist)}",
                 )
             )
+
+    for g0, g1 in instrumental_breaks(lines, cfg, intro=intro):
+        pos = f"\\an5\\pos({W // 2},{H // 2})"
+        events.append(
+            _dialogue(
+                g0, g1, "Instrumental", f"{{{pos}\\fad(400,400)}}{escape(cfg.instrumental_label)}"
+            )
+        )
 
     for i, line in enumerate(timed):
         for t0, k in countdown_dots(i, spans, sched, cfg):
