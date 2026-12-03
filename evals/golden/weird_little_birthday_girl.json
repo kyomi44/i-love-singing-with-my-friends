@@ -1,0 +1,51 @@
+{
+  "song": "Happyness - Weird Little Birthday Girl",
+  "max_split": 0,
+  "max_crammed": 0,
+  "max_runaway": 0,
+  "max_non_monotonic": 0,
+  "lines": [
+    {
+      "line": 1,
+      "text_contains": "I don't know just when you get down",
+      "start": 173.36,
+      "end": 176.62,
+      "tol": 0.6
+    },
+    {
+      "line": 5,
+      "text_contains": "The day you couldn't get your head in the dark door",
+      "start": 203.84,
+      "end": 207.76,
+      "tol": 0.6
+    },
+    {
+      "line": 10,
+      "text_contains": "Somethings have more",
+      "start": 290.68,
+      "end": 294.56,
+      "tol": 0.6
+    },
+    {
+      "line": 11,
+      "text_contains": "An evening in an iron maiden",
+      "start": 297.42,
+      "end": 300.76,
+      "tol": 0.6
+    },
+    {
+      "line": 12,
+      "text_contains": "Morning in your funny little world",
+      "start": 305.38,
+      "end": 308.62,
+      "tol": 0.6
+    },
+    {
+      "line": 16,
+      "text_contains": "We don't really get along",
+      "start": 428.34,
+      "end": 430.44,
+      "tol": 0.6
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "song": "Black Country, New Road - Salem Sisters",
+  "max_split": 0,
+  "max_crammed": 0,
+  "max_runaway": 0,
+  "max_non_monotonic": 0,
+  "lines": [
+    {
+      "line": 1,
+      "text_contains": "Salad days",
+      "start": 12.88,
+      "tol": 0.5
+    },
+    {
+      "line": 2,
+      "text_contains": "Laughter from below",
+      "start": 21.48,
+      "tol": 0.5
+    },
+    {
+      "line": 15,
+      "text_contains": "To the song that I wrote",
+      "start": 91.38,
+      "tol": 0.5
+    },
+    {
+      "line": 29,
+      "text_contains": "what summer is for",
+      "start": 161.87,
+      "tol": 0.5
+    }
+  ]
+}

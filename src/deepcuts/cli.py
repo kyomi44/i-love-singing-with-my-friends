@@ -315,15 +315,103 @@ def nudge(
 
 
 @app.command()
-def report(song: SongArg, config: ConfigOpt = None) -> None:
-    """List lines the aligner was unsure about."""
+def report(
+    song: SongArg,
+    stems: Annotated[
+        bool, typer.Option("--stems/--no-stems", help="Check lead/backing stem leakage.")
+    ] = True,
+    config: ConfigOpt = None,
+) -> None:
+    """List low-confidence lines plus alignment and stem-separation health checks."""
+    from deepcuts.evals import check_alignment, check_stem_leakage
+
     cfg = _cfg(config)
     sd = _song(song, cfg)
     aln = sd.load_alignment()
     out.print(f"[bold]{sd.name}[/]  aligner={aln.aligner} strategy={aln.strategy} stem={aln.stem}")
     if aln.lrc_offset is not None:
         out.print(f"LRC anchors were {aln.lrc_offset:+.2f}s off this audio (auto-corrected)")
+    issues = check_alignment(aln.lines)
+    if stems and sd.stems_path.exists():
+        issues.extend(check_stem_leakage(sd.load_stems(), aln.lines))
+    if issues:
+        htable = Table(
+            title=f"{len(issues)} alignment / stem health issue(s)",
+            show_edge=False,
+            header_style="bold",
+        )
+        htable.add_column("#", justify="right")
+        htable.add_column("check")
+        htable.add_column("detail")
+        for iss in issues[:25]:
+            color = "red" if iss.severity == "error" else "yellow"
+            htable.add_row(str(iss.line_idx + 1), f"[{color}]{iss.code}[/]", escape(iss.detail))
+        out.print(htable)
     _print_flagged(sd, cfg)
+
+
+@app.command("eval")
+def eval_cmd(
+    specs_dir: Annotated[
+        Path, typer.Option("--dir", help="Directory containing golden *.json specs.")
+    ] = Path("evals/golden"),
+    stems: Annotated[
+        bool, typer.Option("--stems/--no-stems", help="Also run stem-leakage checks.")
+    ] = True,
+    config: ConfigOpt = None,
+) -> None:
+    """Run golden regression evals against songs in your library."""
+    from deepcuts.evals import evaluate_song, load_golden_specs
+
+    cfg = _cfg(config)
+    specs = load_golden_specs(specs_dir)
+    if not specs:
+        raise DeepcutsError(f"no golden specs found in {specs_dir}")
+
+    table = Table(title="deepcuts golden evals", show_edge=False, header_style="bold")
+    for col in ("song", "status", "anchors", "MAE", "max err", "issues"):
+        table.add_column(col)
+
+    any_failed = False
+    for spec in specs:
+        try:
+            sd = resolve_song(spec.song, cfg.library_path)
+        except FileNotFoundError:
+            table.add_row(spec.song, "[dim]skip[/]", "–", "–", "–", "not in library")
+            continue
+        res = evaluate_song(sd, spec, check_stems=stems)
+        if res.skipped:
+            table.add_row(res.song_name, "[dim]skip[/]", "–", "–", "–", res.skipped)
+            continue
+        ok = res.passed
+        if not ok:
+            any_failed = True
+        passed_n = sum(1 for r in res.line_results if r.passed)
+        total_n = len(res.line_results)
+        mae = f"{res.mae_ms:.0f} ms" if res.mae_ms is not None else "–"
+        mx = f"{res.max_err_ms:.0f} ms" if res.max_err_ms is not None else "–"
+        iss_summary = (
+            ", ".join(f"L{x.line_idx + 1}:{x.code}" for x in res.issues[:4])
+            if res.issues
+            else "none"
+        )
+        if len(res.issues) > 4:
+            iss_summary += f" (+{len(res.issues) - 4})"
+        table.add_row(
+            res.song_name,
+            "[green]PASS[/]" if ok else "[red]FAIL[/]",
+            f"{passed_n}/{total_n}",
+            mae,
+            mx,
+            iss_summary,
+        )
+        for r in res.line_results:
+            if not r.passed:
+                err.print(f"  [red]✗[/] {res.song_name} line {r.line}: {r.note}")
+
+    out.print(table)
+    if any_failed:
+        raise typer.Exit(1)
 
 
 @app.command()
