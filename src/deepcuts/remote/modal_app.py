@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[3]  # repo root: has pyproject.toml + uv
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "git", "build-essential")
-    .uv_sync(str(ROOT), extras=["separate", "align"])
+    .uv_sync(str(ROOT), extras=["separate", "align", "align-qwen"])
     .env({"HF_HOME": f"{MODELS}/hf", "TORCH_HOME": f"{MODELS}/torch"})
     .add_local_python_source("deepcuts")
 )
@@ -107,6 +107,7 @@ class Worker:
             out, offset = aligner.align(
                 wav, [Line.model_validate(x) for x in lines], language, strategy
             )
+            models.commit()  # persist coarse ASR / VAD / F0 weights downloaded during align
         return {
             "lines": [line.model_dump(mode="json") for line in out],
             "offset": offset,
