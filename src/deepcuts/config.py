@@ -80,9 +80,9 @@ class LyricsConfig(BaseModel):
 
 class AlignConfig(BaseModel):
     aligner: Literal["qwen3", "ctc", "whisperx"] = "ctc"
-    stem: Literal["vocals", "lead"] = "lead"
-    """Which stem to align against. 'lead' avoids backing vocals/echoes stealing words (falls back
-    to 'vocals' if no lead stem exists)."""
+    stem: Literal["vocals", "lead"] = "vocals"
+    """Which stem to align against. 'vocals' keeps double-tracked/reverbed lead vocals that
+    karaoke lead/backing models can otherwise route to 'backing'."""
     strategy: Literal["islands", "auto", "global", "anchored"] = "islands"
     """islands: vocal-island VAD+F0 segmentation -> coarse ASR structural match -> fine chunk
     alignment -> F0/onset polishing. Legacy strategies: auto | global | anchored."""

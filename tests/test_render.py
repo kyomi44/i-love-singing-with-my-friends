@@ -163,6 +163,7 @@ def test_instrumental_breaks_for_gaps_over_10s():
     assert breaks[1][0] == pytest.approx(41.8) and breaks[1][1] == pytest.approx(66.6)
     ass = build_ass(lines, META, cfg, intro=6.0)
     assert ass.count(",Instrumental,") == 2 and "Instrumental" in ass
+    assert "\\kf2020}Instrumental" in ass and "\\kf2480}Instrumental" in ass
 
 
 def test_build_ass_puts_title_under_the_cover_during_the_intro():

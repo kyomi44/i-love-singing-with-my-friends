@@ -208,7 +208,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Lyrics,{cfg.font},{fs},{style_color(cfg.sung_color)},{style_color(cfg.unsung_color)},{style_color(cfg.outline_color)},&H80000000,{bold},0,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
 Style: Title,{cfg.font},{round(fs * 1.25)},{style_color(cfg.unsung_color)},{style_color(cfg.unsung_color)},{style_color(cfg.outline_color)},&H80000000,-1,0,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
 Style: Countdown,{cfg.font},{round(fs * 0.8)},{style_color(cfg.sung_color)},{style_color(cfg.sung_color)},{style_color(cfg.outline_color)},&H80000000,-1,0,0,0,100,100,0,0,1,{cfg.outline},0,5,40,40,40,1
-Style: Instrumental,{cfg.font},{round(fs * 0.85)},{style_color(cfg.unsung_color, alpha=96)},{style_color(cfg.unsung_color, alpha=96)},{style_color(cfg.outline_color)},&H80000000,0,-1,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
+Style: Instrumental,{cfg.font},{round(fs * 0.85)},{style_color(cfg.sung_color)},{style_color(cfg.unsung_color, alpha=96)},{style_color(cfg.outline_color)},&H80000000,0,-1,0,0,100,100,0,0,1,{cfg.outline},2,5,40,40,40,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -252,9 +252,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     for g0, g1 in instrumental_breaks(lines, cfg, intro=intro):
         pos = f"\\an5\\pos({W // 2},{H // 2})"
+        dur_cs = max(1, cs(g1) - cs(g0))
         events.append(
             _dialogue(
-                g0, g1, "Instrumental", f"{{{pos}\\fad(400,400)}}{escape(cfg.instrumental_label)}"
+                g0,
+                g1,
+                "Instrumental",
+                f"{{{pos}\\fad(400,400)\\kf{dur_cs}}}{escape(cfg.instrumental_label)}",
             )
         )
 
