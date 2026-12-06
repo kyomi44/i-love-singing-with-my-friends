@@ -467,14 +467,32 @@ def group_into_chunks(
     max_gap: float = 2.0,
     max_chunk_dur: float = 35.0,
     max_lines: int = 8,
+    grounded: bool = True,
+    max_single_pass_dur: float = 270.0,
 ) -> list[AlignmentChunk]:
     """Group neighbouring lines that live in the same singing stretch into bounded chunks.
 
     Lines separated by a long instrumental (> max_gap) are guaranteed to land in separate chunks,
     so the fine aligner never sees an instrumental gap between them.
+
+    When `grounded=False` (unsynced lyrics with no coarse ASR), avoid blindly slicing a short track
+    (<= max_single_pass_dur) by character proportion, which can cut right through a verse.
     """
     if not matches:
         return []
+    if not grounded:
+        total_start = matches[0].start
+        total_end = max(m.end for m in matches)
+        if total_end - total_start <= max_single_pass_dur:
+            all_islands = sorted({idx for m in matches for idx in m.island_indices})
+            return [
+                AlignmentChunk(
+                    start=total_start,
+                    end=total_end,
+                    line_indices=[m.line_idx for m in matches],
+                    island_indices=all_islands,
+                )
+            ]
     chunks: list[AlignmentChunk] = []
     for m in matches:
         if not chunks:
@@ -514,6 +532,8 @@ def group_into_chunks(
 
 # ---- Coarse island ASR (lazy imports) --------------------------------------------------
 
+DEFAULT_QWEN3_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B"
+
 
 def _slice_wav(audio_path: Path, start: float, end: float, dst: Path) -> Path:
     cmd = [
@@ -526,70 +546,205 @@ def _slice_wav(audio_path: Path, start: float, end: float, dst: Path) -> Path:
     return dst
 
 
+def _transcribe_islands_qwen3(
+    audio_path: Path,
+    islands: list[Island],
+    language: str,
+    device: str,
+    model_name: str = DEFAULT_QWEN3_ASR_MODEL,
+    aligner_model=None,
+) -> list[TimedToken] | None:
+    """Singing-grade PyTorch-native coarse ASR on vocal islands via Qwen3-ASR.
+
+    Returns `None` if `qwen_asr` isn't installed or fails to load (so caller can fall back).
+    """
+    try:
+        import torch
+        from qwen_asr import Qwen3ASRModel
+    except ImportError:
+        return None
+
+    from deepcuts.stages.align.qwen3 import qwen3_language
+
+    lang_name = qwen3_language(language)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    device_map = "cuda:0" if device == "cuda" else device
+    try:
+        asr = Qwen3ASRModel.from_pretrained(
+            model_name,
+            dtype=dtype,
+            device_map=device_map,
+            max_inference_batch_size=8,
+            max_new_tokens=256,
+        )
+    except Exception as exc:
+        log.warning("Qwen3-ASR %r failed to load (%s); trying fallback", model_name, exc)
+        return None
+
+    tokens: list[TimedToken] = []
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        valid: list[tuple[int, Island, Path]] = []
+        for idx, isl in enumerate(islands):
+            if isl.duration < 0.15:
+                continue
+            wav = _slice_wav(audio_path, isl.start, isl.end, tmp_dir / f"isl_{idx}.wav")
+            valid.append((idx, isl, wav))
+
+        if not valid:
+            return []
+
+        try:
+            with torch.inference_mode():
+                results = asr.transcribe(
+                    audio=[str(w) for _, _, w in valid],
+                    language=[lang_name] * len(valid),
+                )
+        except Exception as exc:
+            log.warning("Qwen3-ASR transcription failed (%s)", exc)
+            return None
+
+        for (idx, isl, wav), res in zip(valid, results, strict=False):
+            text = str(getattr(res, "text", "") or "").strip()
+            if not text:
+                continue
+            # If we already have a loaded Qwen3ForcedAligner, get exact word timestamps on the island.
+            aligned_ok = False
+            if aligner_model is not None:
+                try:
+                    with torch.inference_mode():
+                        al = aligner_model.align(audio=str(wav), text=text, language=lang_name)
+                    for item in al[0] if al else []:
+                        tok_text = str(item.text).strip()
+                        if not tok_text:
+                            continue
+                        tokens.append(
+                            TimedToken(
+                                text=tok_text,
+                                start=round(isl.start + float(item.start_time), 3),
+                                end=round(isl.start + float(item.end_time), 3),
+                                island_idx=idx,
+                            )
+                        )
+                    aligned_ok = True
+                except Exception as exc:
+                    log.debug("island %d Qwen3 word-timing fallback (%s)", idx, exc)
+
+            if not aligned_ok:
+                words = text.split()
+                if not words:
+                    continue
+                step = isl.duration / len(words)
+                for k, w_txt in enumerate(words):
+                    tokens.append(
+                        TimedToken(
+                            text=w_txt,
+                            start=round(isl.start + k * step, 3),
+                            end=round(isl.start + (k + 1) * step, 3),
+                            island_idx=idx,
+                        )
+                    )
+
+    # Release ASR weights promptly so VRAM stays free for downstream alignment.
+    del asr
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+    log.info("coarse Qwen3-ASR: %d tokens across %d vocal islands", len(tokens), len(islands))
+    return tokens
+
+
 def transcribe_islands(
     audio_path: Path,
     islands: list[Island],
     language: str,
     device: str,
     model_name: str = "large-v3-turbo",
+    *,
+    aligner_model=None,
 ) -> list[TimedToken]:
     """Run fast ASR *only* on the vocal islands and return real-timeline TimedTokens.
 
-    Tries `faster_whisper` first (fast, low VRAM, word timestamps). Returns [] if unavailable so
-    the caller can cleanly fall back to island-only matching.
+    Prefers PyTorch-native `Qwen3-ASR` (trained on singing + BGM, no cuDNN/ctranslate2 issues),
+    then falls back to `faster-whisper` (with automatic CPU fallback if CUDA cuDNN is missing).
     """
     if not islands:
         return []
+
+    # 1. Prefer Qwen3-ASR when installed (singing-capable + PyTorch-native).
+    qwen_model = model_name if "qwen" in model_name.lower() else DEFAULT_QWEN3_ASR_MODEL
+    qwen_tokens = _transcribe_islands_qwen3(
+        audio_path, islands, language, device, model_name=qwen_model, aligner_model=aligner_model
+    )
+    if qwen_tokens is not None:
+        return qwen_tokens
+
+    # 2. Fallback: faster-whisper (with automatic CPU int8 fallback if CUDA cuDNN fails).
     try:
         from faster_whisper import WhisperModel
     except ImportError:
-        log.debug("faster-whisper not installed; skipping coarse island ASR")
+        log.debug("neither qwen-asr nor faster-whisper installed; skipping coarse island ASR")
         return []
 
     from deepcuts.lang import to_iso1
 
     lang2 = to_iso1(language)
-    compute_type = "float16" if device == "cuda" else "int8"
-    fw_device = "cuda" if device == "cuda" else "cpu"
-    try:
-        model = WhisperModel(model_name, device=fw_device, compute_type=compute_type)
-    except Exception as exc:
-        log.warning(
-            "coarse ASR model %r failed to load (%s); continuing without ASR", model_name, exc
-        )
-        return []
+    fw_attempts = [("cuda", "float16"), ("cpu", "int8")] if device == "cuda" else [("cpu", "int8")]
 
-    tokens: list[TimedToken] = []
-    with tempfile.TemporaryDirectory() as td:
-        tmp_dir = Path(td)
-        for idx, isl in enumerate(islands):
-            if isl.duration < 0.15:
-                continue
-            chunk_wav = _slice_wav(audio_path, isl.start, isl.end, tmp_dir / f"isl_{idx}.wav")
-            try:
-                segments, _ = model.transcribe(
-                    str(chunk_wav),
-                    language=lang2,
-                    word_timestamps=True,
-                    vad_filter=False,  # already segmented into vocal islands
-                    condition_on_previous_text=False,
-                )
-                for seg in segments:
-                    for w in getattr(seg, "words", None) or []:
-                        text = str(w.word).strip()
-                        if not text:
-                            continue
-                        tokens.append(
-                            TimedToken(
-                                text=text,
-                                start=round(isl.start + float(w.start), 3),
-                                end=round(isl.start + float(w.end), 3),
-                                island_idx=idx,
+    for fw_device, compute_type in fw_attempts:
+        try:
+            model = WhisperModel(model_name, device=fw_device, compute_type=compute_type)
+        except Exception as exc:
+            log.warning("faster-whisper load failed on %s (%s)", fw_device, exc)
+            continue
+
+        tokens: list[TimedToken] = []
+        failed = False
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            for idx, isl in enumerate(islands):
+                if isl.duration < 0.15:
+                    continue
+                chunk_wav = _slice_wav(audio_path, isl.start, isl.end, tmp_dir / f"isl_{idx}.wav")
+                try:
+                    segments, _ = model.transcribe(
+                        str(chunk_wav),
+                        language=lang2,
+                        word_timestamps=True,
+                        vad_filter=False,
+                        condition_on_previous_text=False,
+                    )
+                    for seg in segments:
+                        for w in getattr(seg, "words", None) or []:
+                            text = str(w.word).strip()
+                            if not text:
+                                continue
+                            tokens.append(
+                                TimedToken(
+                                    text=text,
+                                    start=round(isl.start + float(w.start), 3),
+                                    end=round(isl.start + float(w.end), 3),
+                                    island_idx=idx,
+                                )
                             )
-                        )
-            except Exception as exc:
-                log.debug(
-                    "coarse ASR failed on island %d (%.1f-%.1fs): %s", idx, isl.start, isl.end, exc
-                )
-    log.info("coarse ASR: %d tokens across %d vocal islands", len(tokens), len(islands))
-    return tokens
+                except Exception as exc:
+                    log.warning(
+                        "faster-whisper failed on %s island %d (%.1f-%.1fs): %s",
+                        fw_device,
+                        idx,
+                        isl.start,
+                        isl.end,
+                        exc,
+                    )
+                    failed = True
+                    break
+        if not failed or tokens:
+            log.info(
+                "coarse ASR (%s): %d tokens across %d vocal islands",
+                fw_device,
+                len(tokens),
+                len(islands),
+            )
+            return tokens
+
+    return []

@@ -34,6 +34,7 @@ from deepcuts.stages.align.coarse import (
 from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
 from deepcuts.stages.align.matching import match_words
 from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
+from deepcuts.stages.align.singability import detect_syllable_nuclei, repair_pileups
 from deepcuts.text import is_alignable
 
 log = logging.getLogger(__name__)
@@ -145,8 +146,11 @@ class CtcAligner:
             pad_before=self.cfg.window_pad_before,
             pad_after=self.cfg.window_pad_after,
         )
-        chunks = group_into_chunks(matches)
-        log.info("grouped %d lines into %d singing chunks", len(out), len(chunks))
+        grounded = bool(tokens) or all(line.anchor is not None for line in out)
+        chunks = group_into_chunks(matches, grounded=grounded)
+        log.info(
+            "grouped %d lines into %d singing chunks (grounded=%s)", len(out), len(chunks), grounded
+        )
 
         for chunk in chunks:
             chunk_words = [w for li in chunk.line_indices for w in out[li].words]
@@ -165,6 +169,19 @@ class CtcAligner:
                     self._align_words(emissions, out[li].words, m.start, m.end, language, "edges")
 
         self._recompact(emissions, out, language, duration)
+        nuclei = detect_syllable_nuclei(
+            feats.levels_db, feats.onset_strength, feats.active, feats.frame_s
+        )
+        repair_pileups(
+            out,
+            feats.active,
+            nuclei,
+            feats.frame_s,
+            duration=duration,
+            realign_fn=lambda ws, t0, t1: self._align_words(
+                emissions, ws, t0, t1, language, "edges"
+            ),
+        )
         fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
         snap_to_onsets(
             out,

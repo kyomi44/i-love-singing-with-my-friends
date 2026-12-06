@@ -415,6 +415,23 @@ def eval_cmd(
 
 
 @app.command()
+def inspect(
+    song: SongArg,
+    open_browser: Annotated[bool, typer.Option("--open/--no-open")] = True,
+    config: ConfigOpt = None,
+) -> None:
+    """Generate an interactive vocal-waveform + word-alignment plot (`out/inspect.html`)."""
+    from deepcuts.stages.render.inspect_plot import write_inspect_html
+
+    cfg = _cfg(config)
+    sd = _song(song, cfg)
+    dst = write_inspect_html(sd)
+    out.print(f"[green]✓[/] inspect   {dst}")
+    if open_browser:
+        webbrowser.open(dst.as_uri())
+
+
+@app.command()
 def serve(
     song: SongArg,
     port: Annotated[int, typer.Option(help="Port for the local editor.")] = 8765,

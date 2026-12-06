@@ -26,6 +26,7 @@ from deepcuts.stages.align.coarse import (
 from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
 from deepcuts.stages.align.matching import match_words
 from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
+from deepcuts.stages.align.singability import detect_syllable_nuclei, repair_pileups
 from deepcuts.text import is_alignable
 
 log = logging.getLogger(__name__)
@@ -90,7 +91,8 @@ def map_qwen_tokens(
             _, s, e = items[idx]
             w.start = offset + float(s)
             w.end = offset + float(e)
-            w.confidence = 0.85
+            # Honest confidence: collapsed zero-duration NAR tokens never get 0.85.
+            w.confidence = 0.05 if (float(e) - float(s)) < 0.03 else 0.85
         return
 
     # Character-span fallback (e.g. Japanese/Chinese where aligner returns per-character items).
@@ -197,7 +199,12 @@ class Qwen3Aligner:
         # Stage 2: Coarse ASR on islands + monotonic structural matching.
         tokens = (
             transcribe_islands(
-                audio, islands, language, self.device, model_name=self.cfg.coarse_asr_model
+                audio,
+                islands,
+                language,
+                self.device,
+                model_name=self.cfg.coarse_asr_model,
+                aligner_model=self.model,
             )
             if self.cfg.coarse_asr and islands
             else []
@@ -210,8 +217,11 @@ class Qwen3Aligner:
             pad_before=self.cfg.window_pad_before,
             pad_after=self.cfg.window_pad_after,
         )
-        chunks = group_into_chunks(matches)
-        log.info("grouped %d lines into %d singing chunks", len(out), len(chunks))
+        grounded = bool(tokens) or all(line.anchor is not None for line in out)
+        chunks = group_into_chunks(matches, grounded=grounded)
+        log.info(
+            "grouped %d lines into %d singing chunks (grounded=%s)", len(out), len(chunks), grounded
+        )
 
         # Stage 3: Fine alignment inside each bounded singing chunk via Qwen3-ForcedAligner.
         lang_name = qwen3_language(language)
@@ -245,6 +255,22 @@ class Qwen3Aligner:
                         exc,
                     )
 
+        # Stage 3.5: Two-brain pileup rejection & acoustic repair (CTC Viterbi -> syllable DP).
+        nuclei = detect_syllable_nuclei(
+            feats.levels_db, feats.onset_strength, feats.active, feats.frame_s
+        )
+        ctc_repair = self._make_ctc_repair(audio, language)
+        repaired = repair_pileups(
+            out,
+            feats.active,
+            nuclei,
+            feats.frame_s,
+            duration=feats.duration,
+            realign_fn=ctc_repair,
+        )
+        if repaired:
+            log.info("singability repair fixed %d collapsed/frozen span(s)", repaired)
+
         # Stage 4: F0 voicing fit, onset snapping, and calibrated confidence.
         fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
         snap_to_onsets(
@@ -258,3 +284,35 @@ class Qwen3Aligner:
             out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
         )
         return out, offset
+
+    def _make_ctc_repair(self, audio: Path, language: str):
+        """Lazy monotonic CTC Viterbi re-aligner invoked ONLY if Qwen3 produces a pileup."""
+        state: dict[str, object] = {}
+
+        def repair(words: list[Word], t0: float, t1: float) -> bool:
+            if "failed" in state:
+                return False
+            if "ctc" not in state:
+                try:
+                    from deepcuts.stages.align.ctc import CtcAligner
+
+                    ctc = CtcAligner(self.cfg, self.device)
+                    wav = ctc._cfa.load_audio(str(audio), ctc.model.dtype, ctc.model.device)
+                    with self._torch.inference_mode():
+                        emissions, stride = ctc._cfa.generate_emissions(
+                            ctc.model, wav, batch_size=self.cfg.batch_size
+                        )
+                    ctc.stride_ms = float(stride)
+                    state["ctc"] = ctc
+                    state["emissions"] = emissions
+                except Exception as exc:
+                    log.debug(
+                        "CTC two-brain repair unavailable (%s); using syllable-nuclei DP", exc
+                    )
+                    state["failed"] = True
+                    return False
+            ctc = state["ctc"]
+            emissions = state["emissions"]
+            return bool(ctc._align_words(emissions, words, t0, t1, language, "edges"))  # type: ignore[attr-defined]
+
+        return repair
