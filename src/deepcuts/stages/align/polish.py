@@ -62,6 +62,35 @@ def fit_to_voicing(
         w.end = max(w.end, min(f * frame_s, cap))  # type: ignore[type-var]
 
 
+def close_legato_gaps(
+    lines: list[Line],
+    active: list[bool],
+    frame_s: float,
+    *,
+    max_gap: float = 0.60,
+    min_active_ratio: float = 0.75,
+) -> None:
+    """In place: close intra-line gaps up to `max_gap` when the voice stays continuously active.
+
+    Eliminates visual `zip -> stop -> zip` wipe stutter during continuous legato singing while
+    keeping real breaths (where `active` drops) open so the wipe pauses naturally.
+    """
+    n = len(active)
+    if n == 0:
+        return
+    for line in lines:
+        timed = [w for w in line.words if w.start is not None and w.end is not None]
+        for a, b in zip(timed, timed[1:], strict=False):
+            gap = b.start - a.end  # type: ignore[operator]
+            if not (0.0 < gap <= max_gap):
+                continue
+            f0 = max(0, int(a.end / frame_s))  # type: ignore[operator]
+            f1 = min(n, max(f0 + 1, int(round(b.start / frame_s))))  # type: ignore[operator]
+            ratio = sum(1 for f in range(f0, f1) if active[f]) / max(1, f1 - f0)
+            if ratio >= min_active_ratio:
+                a.end = b.start
+
+
 def snap_to_onsets(
     lines: list[Line],
     onset_strength: list[float],

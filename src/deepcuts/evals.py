@@ -352,3 +352,70 @@ def evaluate_song(song: SongDir, spec: GoldenSpec, *, check_stems: bool = True) 
             )
         )
     return EvalResult(spec=spec, song_name=song.name, line_results=line_results, issues=issues)
+
+
+# ---- Word-level clip micro-benchmark scorer --------------------------------------------
+
+
+@dataclass
+class WordClipMetrics:
+    onset_mae_ms: float
+    onset_p90_ms: float
+    offset_mae_ms: float
+    max_legato_freeze_s: float
+    legato_stutter_gaps: int
+    jagged_words: int
+    word_count: int
+
+
+def score_word_clip(
+    lines: list[Line],
+    clip_spec: dict,
+    active: list[bool],
+    frame_s: float,
+) -> WordClipMetrics:
+    """Score aligned `lines` (0-indexed matching `clip_spec['lines']`) against exact word truth."""
+    onset_errs: list[float] = []
+    offset_errs: list[float] = []
+    max_freeze = 0.0
+    stutters = 0
+    jagged = 0
+    n = len(active)
+
+    for entry in clip_spec["lines"]:
+        li = int(entry["line"]) - 1
+        gt_words = entry["words"]
+        pred_words = lines[li].words
+        for (gt_txt, gs, ge), pw in zip(gt_words, pred_words, strict=True):
+            assert pw.start is not None and pw.end is not None, f"untimed word {gt_txt}"
+            onset_errs.append(abs(pw.start - float(gs)) * 1000.0)
+            offset_errs.append(abs(pw.end - float(ge)) * 1000.0)
+            if (pw.end - pw.start) < 0.06 - 1e-6:
+                jagged += 1
+
+        # Measure unintended intra-line freezes and wipe stutters during continuous active singing.
+        for a, b in zip(pred_words, pred_words[1:], strict=False):
+            if a.end is None or b.start is None:
+                continue
+            gap = b.start - a.end
+            if gap <= 0.02:
+                continue
+            f0 = max(0, int(a.end / frame_s))
+            f1 = min(n, max(f0 + 1, int(round(b.start / frame_s))))
+            act_ratio = sum(1 for f in range(f0, f1) if active[f]) / max(1, f1 - f0)
+            if act_ratio >= 0.75:
+                max_freeze = max(max_freeze, gap)
+                if gap >= 0.05:
+                    stutters += 1
+
+    ranked = sorted(onset_errs)
+    p90 = ranked[min(len(ranked) - 1, int(0.9 * len(ranked)))] if ranked else 0.0
+    return WordClipMetrics(
+        onset_mae_ms=round(sum(onset_errs) / max(1, len(onset_errs)), 1),
+        onset_p90_ms=round(p90, 1),
+        offset_mae_ms=round(sum(offset_errs) / max(1, len(offset_errs)), 1),
+        max_legato_freeze_s=round(max_freeze, 2),
+        legato_stutter_gaps=stutters,
+        jagged_words=jagged,
+        word_count=len(onset_errs),
+    )

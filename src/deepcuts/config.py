@@ -117,6 +117,9 @@ class AlignConfig(BaseModel):
     max_word_dur: float = 6.0
     gap_close: float = 0.15
     """Gaps shorter than this between words in a line are closed; longer breaths pause the wipe."""
+    legato_gap_close: bool = True
+    """Also close intra-line gaps up to 0.6s when vocal activity stays continuous (smooth legato
+    wipe without zip-stop stutter, while real breaths still pause the wipe)."""
     low_confidence: float = 0.35
     """Lines whose mean word confidence is below this are flagged in `report` and the editor."""
     low_word_confidence: float = 0.2

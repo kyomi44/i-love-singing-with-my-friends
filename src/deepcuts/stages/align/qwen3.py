@@ -25,7 +25,12 @@ from deepcuts.stages.align.coarse import (
 )
 from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
 from deepcuts.stages.align.matching import match_words
-from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
+from deepcuts.stages.align.polish import (
+    calibrate_confidence,
+    close_legato_gaps,
+    fit_to_voicing,
+    snap_to_onsets,
+)
 from deepcuts.stages.align.singability import detect_syllable_nuclei, repair_pileups
 from deepcuts.text import is_alignable
 
@@ -255,11 +260,14 @@ class Qwen3Aligner:
                         exc,
                     )
 
-        # Stage 3.5: Two-brain pileup rejection & acoustic repair (CTC Viterbi -> syllable DP).
+        # Stage 3.5: Two-brain refinement — Qwen3 nailed each line's [start, end] (even across
+        # melismas), while 20ms monotonic CTC refines intra-line word flow on non-melisma lines
+        # (eliminating Qwen3's 80ms frame quantization) and repairs any remaining pileups.
         nuclei = detect_syllable_nuclei(
             feats.levels_db, feats.onset_strength, feats.active, feats.frame_s
         )
-        ctc_repair = self._make_ctc_repair(audio, language)
+        ctc_repair = self._make_ctc_repair(audio, language, feats.active)
+        self._refine_lines_with_ctc(out, feats.active, feats.frame_s, ctc_repair)
         repaired = repair_pileups(
             out,
             feats.active,
@@ -280,13 +288,57 @@ class Qwen3Aligner:
             feats.frame_s,
             max_shift=self.cfg.onset_snap_ms / 1000.0,
         )
+        if self.cfg.legato_gap_close:
+            close_legato_gaps(out, feats.active, feats.frame_s)
         calibrate_confidence(
             out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
         )
         return out, offset
 
-    def _make_ctc_repair(self, audio: Path, language: str):
-        """Lazy monotonic CTC Viterbi re-aligner invoked ONLY if Qwen3 produces a pileup."""
+    def _refine_lines_with_ctc(
+        self, lines: list[Line], active: list[bool], frame_s: float, ctc_repair
+    ) -> None:
+        """Refine intra-line word boundaries at 20ms CTC resolution inside Qwen3's line windows.
+
+        Melisma lines (mean word duration > 0.75s, e.g. long held vowels where speech CTC
+        hallucinates extra transitions) keep Qwen3's singing-trained timings untouched.
+        """
+        n_act = len(active)
+        for i, line in enumerate(lines):
+            alignable = [w for w in line.words if is_alignable(w.text)]
+            if len(alignable) < 2 or line.start is None or line.end is None:
+                continue
+            span = line.end - line.start
+            if span <= 0.15 or (span / len(alignable)) > 0.75:
+                continue  # slow/melisma line: keep singing-trained Qwen3 timings
+            prev_end = lines[i - 1].end if (i > 0 and lines[i - 1].end is not None) else 0.0
+            next_start = (
+                lines[i + 1].start
+                if (i + 1 < len(lines) and lines[i + 1].start is not None)
+                else n_act * frame_s
+            )
+            f_lo = max(0, int(line.start / frame_s))
+            f_hi = min(n_act, int(round(line.end / frame_s)))
+            act_frames = [f for f in range(f_lo, f_hi) if active[f]]
+            clean_start = act_frames[0] * frame_s if act_frames else line.start
+            ws = max(prev_end, clean_start - 0.12)
+            we = min(next_start, line.end + 0.20)
+            if we - ws < 0.20:
+                continue
+            trial = [w.model_copy(deep=True) for w in line.words]
+            for tw in trial:
+                tw.start = tw.end = tw.confidence = None
+            if ctc_repair(trial, ws, we) and all(tw.timed for tw in trial if is_alignable(tw.text)):
+                timed_t = [tw for tw in trial if tw.timed]
+                max_gap = max(
+                    (b.start - a.end for a, b in zip(timed_t, timed_t[1:], strict=False)),  # type: ignore[operator]
+                    default=0.0,
+                )
+                if max_gap <= 0.9:
+                    line.words = trial
+
+    def _make_ctc_repair(self, audio: Path, language: str, active: list[bool]):
+        """Lazy monotonic 20ms CTC Viterbi aligner (silence-masked) inside bounded windows."""
         state: dict[str, object] = {}
 
         def repair(words: list[Word], t0: float, t1: float) -> bool:
@@ -303,6 +355,10 @@ class Qwen3Aligner:
                             ctc.model, wav, batch_size=self.cfg.batch_size
                         )
                     ctc.stride_ms = float(stride)
+                    n_em = int(emissions.shape[0])
+                    act_pad = (active + [False] * max(0, n_em - len(active)))[:n_em]
+                    if any(act_pad):
+                        emissions = ctc._mask_silence(emissions, act_pad)
                     state["ctc"] = ctc
                     state["emissions"] = emissions
                 except Exception as exc:

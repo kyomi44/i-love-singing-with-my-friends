@@ -33,7 +33,12 @@ from deepcuts.stages.align.coarse import (
 )
 from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
 from deepcuts.stages.align.matching import match_words
-from deepcuts.stages.align.polish import calibrate_confidence, fit_to_voicing, snap_to_onsets
+from deepcuts.stages.align.polish import (
+    calibrate_confidence,
+    close_legato_gaps,
+    fit_to_voicing,
+    snap_to_onsets,
+)
 from deepcuts.stages.align.singability import detect_syllable_nuclei, repair_pileups
 from deepcuts.text import is_alignable
 
@@ -153,20 +158,23 @@ class CtcAligner:
         )
 
         for chunk in chunks:
-            chunk_words = [w for li in chunk.line_indices for w in out[li].words]
-            star = "edges" if len(chunk.line_indices) == 1 else "segment"
-            if not self._align_words(
-                emissions, chunk_words, chunk.start, chunk.end, language, star
-            ):
-                log.debug(
-                    "chunk alignment failed (%.1f-%.1fs, lines %s); falling back per-line",
-                    chunk.start,
-                    chunk.end,
-                    chunk.line_indices,
+            # Align per matched line with star="edges" when multiple lines share a chunk so CTC
+            # never inserts multi-second <star> wildcards *between* words inside a single sung line.
+            if len(chunk.line_indices) == 1:
+                li = chunk.line_indices[0]
+                self._align_words(
+                    emissions, out[li].words, chunk.start, chunk.end, language, "edges"
                 )
-                for li in chunk.line_indices:
-                    m = matches[li]
-                    self._align_words(emissions, out[li].words, m.start, m.end, language, "edges")
+            else:
+                chunk_words = [w for li in chunk.line_indices for w in out[li].words]
+                if not self._align_words(
+                    emissions, chunk_words, chunk.start, chunk.end, language, "edges"
+                ):
+                    for li in chunk.line_indices:
+                        m = matches[li]
+                        self._align_words(
+                            emissions, out[li].words, m.start, m.end, language, "edges"
+                        )
 
         self._recompact(emissions, out, language, duration)
         nuclei = detect_syllable_nuclei(
@@ -190,6 +198,8 @@ class CtcAligner:
             feats.frame_s,
             max_shift=self.cfg.onset_snap_ms / 1000.0,
         )
+        if self.cfg.legato_gap_close:
+            close_legato_gaps(out, feats.active, feats.frame_s)
         calibrate_confidence(
             out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
         )

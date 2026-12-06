@@ -140,14 +140,27 @@ def min_word_duration(text: str, max_sps: float) -> float:
     return max(0.045, (syl / max_sps) * 0.55)
 
 
-def is_collapsed_word(w: Word, next_start: float | None, max_sps: float) -> bool:
-    """True if a raw aligner word collapsed onto a zero/impossible duration or out-of-order point."""
+def is_collapsed_word(
+    w: Word,
+    next_start: float | None,
+    max_sps: float,
+    *,
+    prev_end: float | None = None,
+) -> bool:
+    """True if a raw aligner word collapsed onto a zero/impossible duration or bin collision.
+
+    80ms-frame NAR aligners (like Qwen3-ForcedAligner) often assign two fast consecutive words to
+    the *exact same* 80ms bin (`start_a == start_b`, `dur == 0.08s`), so checking overlap against
+    `prev_end` and `next_start` is essential before `enforce_monotonic` pushes them apart.
+    """
     if w.start is None or w.end is None:
         return True
     dur = w.end - w.start
     if dur < min_word_duration(w.text, max_sps):
         return True
-    return bool(next_start is not None and next_start < w.start - 0.01)
+    if next_start is not None and (next_start <= w.start + 0.015 or w.end > next_start + 0.02):
+        return True
+    return bool(prev_end is not None and prev_end > w.start + 0.02)
 
 
 def distribute_on_syllable_nuclei(
@@ -250,14 +263,15 @@ def repair_pileups(
         return 0
     song_end = duration if duration is not None else len(active) * frame_s
 
-    # 1. Identify collapsed / impossible raw words.
+    # 1. Identify collapsed / bin-collided / impossible raw words.
     bad = [False] * n
     for idx, (_, _, w) in enumerate(flat):
+        prev_e = flat[idx - 1][2].end if idx > 0 else None
         nxt_s = flat[idx + 1][2].start if idx + 1 < n else None
         t0 = w.start if w.start is not None else 0.0
         t1 = w.end if w.end is not None else t0 + 0.5
         sps = max_plausible_sps(nuclei, t0, t1)
-        if is_collapsed_word(w, nxt_s, sps):
+        if is_collapsed_word(w, nxt_s, sps, prev_end=prev_e):
             bad[idx] = True
 
     # Also catch an entire line frozen over an absurdly long span (> 10s with > 4s single word)
