@@ -18,22 +18,44 @@ deepcuts make "~/Music/Broadcast - Pendulum.flac"
 
 Most bad karaoke timing comes from someone tapping along by hand, or from line-level LRC files timed against a different master than the one playing. deepcuts does it differently:
 
-1. **Separate first.** A RoFormer model isolates the lead vocals from the band and backing harmonies, so the aligner hears the lead singer instead of guitars or echoes.
-2. **Strip out long instrumentals before aligning.** The default `islands` strategy fuses stem energy, neural VAD (Silero VAD), and vocal pitch voicing (SwiftF0) to find the contiguous *vocal islands* where someone is actually singing. Long intros and solos disappear before alignment runs.
-3. **Match structure first, then align words.** Fast ASR (`faster-whisper`) runs *only* on the vocal islands and matches your known lyrics with monotonic sequence alignment—treating LRC timestamps as soft hints, not ground truth, so bad LRC stamps or different masters can't derail it. Each bounded singing chunk is then force-aligned with **`Qwen3-ForcedAligner-0.6B`** (`--aligner qwen3`, trained on singing + BGM, Apache 2.0, native CJK) or **MMS CTC** (`--aligner ctc`, ~1,100 languages).
-4. **Lock highlights to the voice.** Word starts snap to vocal onsets (±60 ms), sustained notes hold only while vocal $F_0$ stays voiced (stopping cleanly before reverb tails), and breaths pause the wipe instead of dragging.
-5. **Flag what it isn't sure about.** Confidence combines aligner score, vocal voicing coverage, and coarse ASR agreement. Low-confidence lines are listed after every run so you can fix them by ear in a browser editor and re-render in seconds, with no ML re-run.
+1. **Separate first (with auto-leak protection).** Mel-Band RoFormer isolates `vocals.wav` + `instrumental.wav`, then a karaoke model splits `lead.wav` + `backing.wav`. Alignment always runs on `vocals.wav` so double-tracked or reverby indie vocals never vanish, and `render` automatically detects if the karaoke splitter routed main lead vocals into `backing.wav` (`lead_in_backing`) and falls back to clean `instrumental.wav`.
+2. **Strip out long instrumentals before aligning.** The default `islands` strategy fuses stem energy, neural VAD (Silero VAD), and vocal pitch voicing (SwiftF0) to extract the contiguous *vocal islands* where someone is actually singing—plus acoustic **syllable nuclei** to measure the singer's actual local singing rate. Long intros and solos disappear before alignment runs.
+3. **Decouple macro structure from micro word boundaries.**
+   - **Macro (song → lines):** **`Qwen3-ASR-0.6B`** (singing + BGM trained, PyTorch-native; falls back to `faster-whisper`) transcribes *only* the vocal islands and matches your known lyrics via fuzzy monotonic DP. Unsynced lyrics work out of the box, and LRC timestamps act as soft hints rather than brittle hard windows.
+   - **Micro (lines → words):** Each bounded singing chunk is force-aligned with **20 ms monotonic MMS CTC** (`--aligner ctc`, default for smooth frame-by-frame flow across ~1,100 languages) or **`Qwen3-ForcedAligner-0.6B`** (`--aligner qwen3`, Apache 2.0, native CJK).
+4. **Enforce physical singability & lock highlights to the voice.** Collapsed zero-duration tokens and frozen-neighbor pileups are rejected before monotonicity clamping and repaired via **two-brain CTC Viterbi / syllable-nuclei DP** (adapting automatically from slow ballads to fast rap). Word starts snap to vocal onsets (±60 ms), sustained notes hold while vocal $F_0$ stays voiced, and breaths pause the wipe instead of dragging.
+5. **Observe, verify, and fix fast.** `deepcuts report` runs automatic alignment & stem-leakage checks (`split_line`, `crammed_line`, `runaway_word`, `lead_in_backing`), `deepcuts inspect` renders an interactive vocal-waveform + word-box timeline (`out/inspect.html`), `deepcuts eval` checks golden regression specs, and `deepcuts serve` lets you tweak any line by ear and re-render in seconds.
 
 > "Diarization" (who is singing when) is a different problem from timing. deepcuts uses it only for **duets**, to colour lines by singer. Timing comes from forced alignment.
 
-## Pipeline
+## Pipeline & Alignment Architecture
 
 ```
  source.flac ─► ingest ─► lyrics ─► separate ─────────────► align ─► (diarize) ─► render
    or URL          │         │         │                      │          │           │
                 audio.wav   LRCLIB   vocals + instrumental   word      singer      .mp4  .ass
                 meta.json   + more   lead + backing          timings   parts       .lrc  .json
-                            or ASR   karaoke = inst + backing
+                            or ASR   karaoke = inst + backing                      inspect.html
+                                     (auto-fallback to inst on lead_in_backing)
+```
+
+Inside `align` (`strategy = "islands"`):
+
+```
+ vocals.wav ──► [1. Vocal Islands]   Energy + Silero VAD + SwiftF0 + Syllable Nuclei
+                      │
+                      ▼
+                [2. Macro Structure] Qwen3-ASR-0.6B on islands only + fuzzy monotonic DP
+                      │              (turns unsynced lyrics into grounded chunks; LRC = soft prior)
+                      ▼
+                [3. Micro Alignment] Bounded chunks -> 20 ms monotonic CTC (or Qwen3-ForcedAligner)
+                      │
+                      ▼
+                [4. Singability]     Reject 0ms pileups -> Two-Brain CTC / Syllable-Nuclei DP repair
+                      │              -> F0 voicing holds + vocal-onset snap + calibrated confidence
+                      ▼
+                [5. Render & Verify] 6s title card + \kf gradient Instrumental breaks
+                                     + report / inspect / eval health checks
 ```
 
 Every stage caches its output in the song folder and re-runs only when its inputs or settings change. Edit `lyrics.txt` and `deepcuts align` reruns. Tweak colours and only `render` reruns.
@@ -103,11 +125,12 @@ The lyrics follow the audio's own sample clock, so they can't drift from the mus
 ## Fixing timing by ear & regression evals
 
 ```bash
-deepcuts report "french disko"     # low-confidence lines + split/crammed/stem-leakage health checks
+deepcuts report  "french disko"    # low-confidence lines + split/crammed/stem-leakage health checks
+deepcuts inspect "french disko"    # interactive vocal-waveform + syllable-nuclei + word-box plot
 deepcuts eval                      # run golden regression specs in evals/golden/ against your library
-deepcuts serve  "french disko"     # opens the timing editor in your browser
-deepcuts nudge  "french disko" --ms -120            # or shift the whole song
-deepcuts nudge  "french disko" --ms 80 --line 12    # ...or a single line
+deepcuts serve   "french disko"    # opens the timing editor in your browser
+deepcuts nudge   "french disko" --ms -120            # or shift the whole song
+deepcuts nudge   "french disko" --ms 80 --line 12    # ...or a single line
 ```
 
 `deepcuts report` also runs automatic alignment and stem-separation health checks (`split_line`, `crammed_line`, `runaway_word`, and `lead_in_backing` when the karaoke splitter routes double-tracked lead vocals into `backing.wav`, flagging tracks where `--backing remove` gives a cleaner karaoke mix).
