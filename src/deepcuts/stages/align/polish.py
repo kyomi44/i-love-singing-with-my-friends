@@ -44,10 +44,18 @@ def fit_to_voicing(
             w.start = max(w.start, idx[0] * frame_s)  # type: ignore[type-var]
             w.end = min(w.end, (idx[-1] + 1) * frame_s)  # type: ignore[type-var]
 
-    # 2. Hold through continuously voiced notes (never past next word or max_hold).
+    # 2. Hold through continuously voiced notes:
+    #    - Phrase-final words (last word in a line, or before a >= 0.35s pause) may hold up to
+    #      `max_hold` through sustained F0.
+    #    - Inner words in a flowing phrase only extend by a brief tail (<= 0.12s) so they never
+    #      greedily steal the next word's note.
+    last_in_line = {id(line.words[-1]) for line in lines if line.words}
     for i, w in enumerate(words):
         next_start = words[i + 1].start if i + 1 < len(words) else n * frame_s
-        cap = min(next_start, w.start + max_hold)  # type: ignore[type-var, operator]
+        gap_after = next_start - w.end  # type: ignore[operator]
+        is_phrase_end = (i == len(words) - 1) or (id(w) in last_in_line) or (gap_after >= 0.35)
+        hold_limit = (w.start + max_hold) if is_phrase_end else (w.end + 0.12)  # type: ignore[operator]
+        cap = min(next_start, hold_limit)  # type: ignore[type-var]
         f = int(round(w.end / frame_s))  # type: ignore[operator]
         while f < n and voicing[f] and (f + 1) * frame_s <= cap:
             f += 1

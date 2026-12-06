@@ -32,7 +32,14 @@ MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
 class HealthIssue:
     """One structural alignment or stem-separation problem on a specific line."""
 
-    code: Literal["split_line", "crammed_line", "runaway_word", "non_monotonic", "lead_in_backing"]
+    code: Literal[
+        "split_line",
+        "crammed_line",
+        "jagged_word",
+        "runaway_word",
+        "non_monotonic",
+        "lead_in_backing",
+    ]
     line_idx: int  # 0-based
     detail: str
     severity: Literal["error", "warn"] = "error"
@@ -171,6 +178,15 @@ def check_alignment(
             issues.append(
                 HealthIssue(
                     "runaway_word", i, f"single word spans {longest:.1f}s (> {max_word_dur}s)"
+                )
+            )
+
+        # Jagged / collapsed single word (< 40 ms).
+        shortest = min(w.end - w.start for w in timed)  # type: ignore[operator]
+        if shortest < 0.04 - 1e-6:
+            issues.append(
+                HealthIssue(
+                    "jagged_word", i, f"word compressed to {shortest * 1000:.0f}ms (< 40ms)"
                 )
             )
 

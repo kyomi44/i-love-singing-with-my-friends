@@ -92,14 +92,15 @@ def clamp_long_words(lines: list[Line], max_dur: float) -> list[Line]:
 def enforce_monotonic(lines: list[Line], min_dur: float) -> list[Line]:
     lines = _copy(lines)
     flat = [w for w in _flat(lines) if w.timed]
+    step = max(0.01, min_dur)
     prev_start = float("-inf")
     for w in flat:
-        w.start = max(w.start, prev_start + 0.01)  # type: ignore[type-var]
-        w.end = max(w.end, w.start + min_dur)  # type: ignore[type-var, operator]
+        w.start = max(w.start, prev_start + step)  # type: ignore[type-var]
+        w.end = max(w.end, w.start + step)  # type: ignore[type-var, operator]
         prev_start = w.start
     for a, b in zip(flat, flat[1:], strict=False):
         if a.end > b.start:  # type: ignore[operator]
-            a.end = max(a.start + 0.01, b.start)  # type: ignore[operator, type-var]
+            a.end = max(a.start + step, b.start)  # type: ignore[operator, type-var]
     return lines
 
 
