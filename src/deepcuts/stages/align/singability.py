@@ -274,6 +274,37 @@ def repair_pileups(
         if is_collapsed_word(w, nxt_s, sps, prev_end=prev_e):
             bad[idx] = True
 
+    # 1b. Catch orphan line-initial words snapped onto the previous line's tail (e.g. "I" grabbed
+    # from a previous overlapping singer's reverb tail, leaving a >=0.7s dead gap or stretched word 2).
+    for idx in range(1, n - 1):
+        li, wi, w0 = flat[idx]
+        prev_li, _, prev_w = flat[idx - 1]
+        nxt_li, _, w1 = flat[idx + 1]
+        if (
+            wi != 0
+            or prev_li == li
+            or nxt_li != li
+            or prev_w.end is None
+            or w0.start is None
+            or w0.end is None
+            or w1.start is None
+            or w1.end is None
+        ):
+            continue
+        if w0.start - prev_w.end <= 0.05:
+            mid_gap = w1.start - w0.end
+            w0_dur = w0.end - w0.start
+            w1_dur = w1.end - w1.start
+            if mid_gap >= 0.70:
+                bad[idx] = True
+            elif (
+                w0_dur <= 0.14
+                and w1_dur >= 1.40
+                and (w1.confidence is None or w1.confidence < 0.25)
+            ):
+                bad[idx] = True
+                bad[idx + 1] = True
+
     # Also catch an entire line frozen over an absurdly long span (> 10s with > 4s single word)
     # when adjacent to collapsed words (e.g. Standing on the Corner lines 22-24).
     for idx, (_, _, w) in enumerate(flat):
@@ -331,12 +362,10 @@ def repair_pileups(
             f_lo = max(0, int(lo / frame_s))
             f_hi = min(len(active), int(round(hi / frame_s)))
             min_sil_frames = max(1, int(round(0.25 / frame_s)))
-            # Find the last silent run >=250ms before the active island nearest `raw_starts[0]` (or `hi`)
-            ref_t = raw_starts[0] if raw_starts else hi
-            f_ref = min(f_hi, max(f_lo, int(round(ref_t / frame_s))))
+            # Find the last silent run >=250ms before `hi` (the next good word's start)
             sil_run = 0
             last_sil_end: int | None = None
-            for f in range(f_lo, f_ref):
+            for f in range(f_lo, f_hi):
                 if not active[f]:
                     sil_run += 1
                     if sil_run >= min_sil_frames:

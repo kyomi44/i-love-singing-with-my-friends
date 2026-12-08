@@ -300,3 +300,23 @@ def test_check_alignment_flags_anchor_drift_on_synced_lrc():
     ]
     issues = check_alignment(lines)
     assert any(iss.code == "anchor_drift" and iss.line_idx == 5 for iss in issues)
+
+
+def test_orphan_lead_word_detected_and_repaired():
+    from deepcuts.evals import check_alignment
+    from deepcuts.stages.align.singability import repair_pileups
+
+    # Reproduces "I wanted to say" / "I missed you" where CTC grabs "I" onto the tail of prev line
+    lines = [
+        Line(words=[W("say", 65.70, 66.18, 0.6)]),
+        Line(words=[W("I", 66.18, 66.58, 0.8), W("missed", 67.72, 68.52, 0.7)]),
+    ]
+    issues = check_alignment(lines)
+    assert any(iss.code == "orphan_lead_word" and iss.line_idx == 1 for iss in issues)
+
+    # Active vocal islands: 65.5..66.2s, silence 66.2..67.4s, active 67.4..69.0s
+    fs = 0.02
+    active = [False] * int(65.5 / fs) + [True] * 35 + [False] * 60 + [True] * 100
+    repaired = repair_pileups(lines, active, [67.45, 67.72], fs, duration=70.0)
+    assert repaired == 1
+    assert lines[1].words[0].start >= 67.20

@@ -156,11 +156,38 @@ def check_alignment(
     """Check aligned lines for split lines, word cramming, runaway words, and monotonicity."""
     issues: list[HealthIssue] = []
     prev_end = -1e9
+    prev_line_end: float | None = None
 
     for i, line in enumerate(lines):
         timed = [w for w in line.words if w.start is not None and w.end is not None]
         if not timed:
             continue
+
+        # Orphan lead word: line's first word snapped onto previous line's tail (gap <= 50ms)
+        # leaving either a >=0.7s dead gap before word 2 or a low-conf stretched word 2.
+        if prev_line_end is not None and len(timed) >= 2:
+            w0, w1 = timed[0], timed[1]
+            lead_gap = float(w0.start) - prev_line_end  # type: ignore[arg-type]
+            mid_gap = float(w1.start) - float(w0.end)  # type: ignore[arg-type]
+            w0_dur = float(w0.end) - float(w0.start)  # type: ignore[arg-type]
+            w1_dur = float(w1.end) - float(w1.start)  # type: ignore[arg-type]
+            if lead_gap <= 0.05 and (
+                mid_gap >= 0.70
+                or (
+                    w0_dur <= 0.14
+                    and w1_dur >= 1.40
+                    and (w1.confidence is None or w1.confidence < 0.25)
+                )
+            ):
+                issues.append(
+                    HealthIssue(
+                        "orphan_lead_word",
+                        i,
+                        f"first word {w0.text!r} snapped onto previous line tail "
+                        f"(gap {lead_gap * 1000:.0f}ms, next gap {mid_gap:.2f}s)",
+                        severity="warn",
+                    )
+                )
 
         # Monotonicity across lines & words.
         non_mono = False
@@ -170,6 +197,7 @@ def check_alignment(
             prev_end = max(prev_end, float(w.end))  # type: ignore[arg-type]
         if non_mono:
             issues.append(HealthIssue("non_monotonic", i, "timestamps go backwards"))
+        prev_line_end = float(timed[-1].end)  # type: ignore[arg-type]
 
         # Split line: gap > max_word_gap between consecutive words in the same line.
         gaps = [
