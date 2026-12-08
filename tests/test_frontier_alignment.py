@@ -300,4 +300,3 @@ def test_check_alignment_flags_anchor_drift_on_synced_lrc():
     ]
     issues = check_alignment(lines)
     assert any(iss.code == "anchor_drift" and iss.line_idx == 5 for iss in issues)
-

@@ -354,7 +354,9 @@ def report(
 def eval_cmd(
     song: Annotated[
         str | None,
-        typer.Argument(help="Optional song name/substring (evaluates golden spec or health checks)."),
+        typer.Argument(
+            help="Optional song name/substring (evaluates golden spec or health checks)."
+        ),
     ] = None,
     specs_dir: Annotated[
         Path, typer.Option("--dir", help="Directory containing golden *.json specs.")
