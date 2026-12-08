@@ -1,0 +1,53 @@
+{
+  "song": "Cindy Lee - Diamond Jubilee",
+  "max_split": 0,
+  "max_crammed": 0,
+  "max_jagged": 0,
+  "max_runaway": 0,
+  "max_non_monotonic": 0,
+  "max_anchor_drift": 0,
+  "lines": [
+    {
+      "line": 1,
+      "text_contains": "In the diamond's eye",
+      "start": 123.92,
+      "end": 126.96,
+      "tol": 0.5
+    },
+    {
+      "line": 7,
+      "text_contains": "In a fantasy",
+      "start": 153.94,
+      "end": 156.68,
+      "tol": 0.5
+    },
+    {
+      "line": 11,
+      "text_contains": "Only killing time",
+      "start": 185.42,
+      "end": 188.48,
+      "tol": 0.5
+    },
+    {
+      "line": 17,
+      "text_contains": "Shining down on me",
+      "start": 215.12,
+      "end": 217.10,
+      "tol": 0.5
+    },
+    {
+      "line": 18,
+      "text_contains": "My only memory",
+      "start": 221.00,
+      "end": 223.68,
+      "tol": 0.5
+    },
+    {
+      "line": 20,
+      "text_contains": "Always of you",
+      "start": 231.00,
+      "end": 234.38,
+      "tol": 0.5
+    }
+  ]
+}

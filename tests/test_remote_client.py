@@ -115,7 +115,7 @@ def test_alignment_runs_remotely_and_is_postprocessed_locally(song, fake):
     assert len(fake.align.calls) == 1
     _, sent_lines, language, strategy, _ = fake.align.calls[0]
     assert language == "eng" and strategy == "islands" and sent_lines[0]["anchor"] == 1.0
-    assert aln.lrc_offset == 0.5 and aln.aligner == "ctc"
+    assert aln.lrc_offset == 0.5 and aln.aligner == "qwen3"
     assert all(w.timed for line in aln.lines for w in line.words)
 
 

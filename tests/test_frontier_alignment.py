@@ -256,3 +256,48 @@ def test_calibrate_confidence_penalizes_silence_and_rewards_agreement():
     calibrate_confidence(lines, matches, active, active, fs, has_f0=True)
     assert lines[0].words[0].confidence == 0.0
     assert lines[1].words[0].confidence >= 0.8
+
+
+def test_anchors_verified_accepts_synced_lrc_and_rejects_bogus_intro_stamp():
+    from deepcuts.stages.align.qwen3 import _anchors_verified
+
+    islands = [Island(start=124.0, end=127.0), Island(start=129.0, end=132.0)]
+    good_lrc = [L("In the diamond's eye", anchor=124.1), L("Shining down on me", anchor=129.2)]
+    assert _anchors_verified(good_lrc, islands) is True
+
+    bogus_lrc = [L("In the diamond's eye", anchor=0.0), L("Shining down on me", anchor=129.2)]
+    assert _anchors_verified(bogus_lrc, islands) is False
+
+
+def test_repair_pileups_respects_inter_line_silence_floor():
+    from deepcuts.stages.align.singability import repair_pileups
+
+    fs = 0.02
+    # 0..1.0s active (line 1), 1.0..4.0s silent gap, 4.0..6.0s active (line 2)
+    active = [True] * 50 + [False] * 150 + [True] * 100
+    nuclei = [0.2, 4.05, 4.4, 4.9]
+    lines = [
+        Line(words=[W("find", 0.2, 0.95, 0.9)]),
+        Line(words=[W("In", 4.05, 4.06, 0.05), W("fantasy", 4.4, 5.5, 0.9)]),
+    ]
+    repaired = repair_pileups(lines, active, nuclei, fs, duration=6.0)
+    assert repaired == 1
+    # "In" must stay at >=4.0s after the 3-second silent gap, never pulled back to 0.95s!
+    assert lines[1].words[0].start >= 3.95
+
+
+def test_check_alignment_flags_anchor_drift_on_synced_lrc():
+    from deepcuts.evals import check_alignment
+
+    lines = [
+        Line(words=[W("a", 10.0, 11.0)], anchor=10.0),
+        Line(words=[W("b", 15.0, 16.0)], anchor=15.0),
+        Line(words=[W("c", 20.0, 21.0)], anchor=20.0),
+        Line(words=[W("d", 25.0, 26.0)], anchor=25.0),
+        Line(words=[W("e", 30.0, 31.0)], anchor=30.0),
+        Line(words=[W("drifted", 41.8, 42.8)], anchor=35.0),  # +6.8s chorus steal!
+        Line(words=[W("g", 45.0, 46.0)], anchor=45.0),
+    ]
+    issues = check_alignment(lines)
+    assert any(iss.code == "anchor_drift" and iss.line_idx == 5 for iss in issues)
+

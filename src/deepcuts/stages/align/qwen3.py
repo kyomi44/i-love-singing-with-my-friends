@@ -19,11 +19,13 @@ from deepcuts.config import AlignConfig
 from deepcuts.errors import MissingExtra
 from deepcuts.models import Line, Word
 from deepcuts.stages.align.coarse import (
+    AlignmentChunk,
+    estimate_lrc_island_offset,
     group_into_chunks,
     match_lines_to_islands,
     transcribe_islands,
 )
-from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
+from deepcuts.stages.align.islands import Island, detect_islands, extract_vocal_features
 from deepcuts.stages.align.matching import match_words
 from deepcuts.stages.align.polish import (
     calibrate_confidence,
@@ -146,6 +148,31 @@ def _slice_chunk(audio: Path, start: float, end: float, dst: Path) -> Path:
     return dst
 
 
+def _anchors_verified(lines: list[Line], islands: list[Island]) -> bool:
+    """True when every line has an LRC anchor and >=85% land on real vocal islands (max miss <= 4s).
+
+    Lets default `strategy='islands'` skip noisy coarse ASR on reverbed vocals when the LRC is
+    already verified against acoustic islands, while still falling through to full ASR whenever
+    an LRC has bogus 0:00 intro stamps or wrong-edition drift.
+    """
+    if not lines or not islands or not all(line.anchor is not None for line in lines):
+        return False
+    anchors = [float(line.anchor) for line in lines]  # type: ignore[arg-type]
+    if any(b < a - 0.05 for a, b in zip(anchors, anchors[1:], strict=False)):
+        return False
+    offset = estimate_lrc_island_offset(anchors, islands)
+    dists: list[float] = []
+    for a in anchors:
+        t = a + offset
+        d = min(
+            0.0 if (isl.start <= t <= isl.end) else min(abs(t - isl.start), abs(t - isl.end))
+            for isl in islands
+        )
+        dists.append(d)
+    close = sum(1 for d in dists if d <= 1.5)
+    return (close / len(dists)) >= 0.85 and max(dists) <= 4.0
+
+
 class Qwen3Aligner:
     """Four-stage frontier aligner: vocal islands -> coarse ASR match -> Qwen3 -> F0 polish."""
 
@@ -202,6 +229,10 @@ class Qwen3Aligner:
         )
 
         # Stage 2: Coarse ASR on islands + monotonic structural matching.
+        has_anchors = all(line.anchor is not None for line in out)
+        use_anchored = (strategy == "anchored" and has_anchors) or (
+            strategy in ("islands", "auto") and _anchors_verified(out, islands)
+        )
         tokens = (
             transcribe_islands(
                 audio,
@@ -211,7 +242,7 @@ class Qwen3Aligner:
                 model_name=self.cfg.coarse_asr_model,
                 aligner_model=self.model,
             )
-            if self.cfg.coarse_asr and islands
+            if (self.cfg.coarse_asr and islands and not use_anchored)
             else []
         )
         matches, offset = match_lines_to_islands(
@@ -222,8 +253,13 @@ class Qwen3Aligner:
             pad_before=self.cfg.window_pad_before,
             pad_after=self.cfg.window_pad_after,
         )
-        grounded = bool(tokens) or all(line.anchor is not None for line in out)
-        chunks = group_into_chunks(matches, grounded=grounded)
+        grounded = bool(tokens) or has_anchors
+        if use_anchored or (has_anchors and offset is not None):
+            chunks = [
+                AlignmentChunk(start=m.start, end=m.end, line_indices=[m.line_idx]) for m in matches
+            ]
+        else:
+            chunks = group_into_chunks(matches, grounded=grounded)
         log.info(
             "grouped %d lines into %d singing chunks (grounded=%s)", len(out), len(chunks), grounded
         )

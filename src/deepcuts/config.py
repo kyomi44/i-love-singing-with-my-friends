@@ -83,7 +83,7 @@ class LyricsConfig(BaseModel):
 
 
 class AlignConfig(BaseModel):
-    aligner: Literal["qwen3", "ctc", "whisperx"] = "ctc"
+    aligner: Literal["qwen3", "ctc", "whisperx"] = "qwen3"
     stem: Literal["vocals", "lead"] = "vocals"
     """Which stem to align against. 'vocals' keeps double-tracked/reverbed lead vocals that
     karaoke lead/backing models can otherwise route to 'backing'."""

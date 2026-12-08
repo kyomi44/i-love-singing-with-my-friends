@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#f3f1ea" />
+<title>thesis — norae</title>
+<meta name="description" content="norae thesis · building a world where we all win" />
+<meta property="og:type" content="article" />
+<meta property="og:url" content="https://no-rae.com/thesis" />
+<meta property="og:title" content="thesis — norae" />
+<meta property="og:description" content="Co-evolution begins where technology makes us more human, not less needed." />
+<meta property="og:image" content="https://no-rae.com/og.jpg" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="thesis — norae" />
+<meta name="twitter:image" content="https://no-rae.com/og.jpg" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%23f3f1ea'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' fill='%23111110' font-family='Georgia,serif' font-size='40'%3En%3C/text%3E%3C/svg%3E" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html {
+    background: #f3f1ea;
+    color: #151513;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    min-height: 100vh;
+    position: relative;
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+    background-color: #f3f1ea;
+    /* Subtle architectural drafting grid matching the index canvas */
+    background-image:
+      linear-gradient(to right, rgba(20, 20, 18, 0.055) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(20, 20, 18, 0.055) 1px, transparent 1px);
+    background-size: 72px 72px;
+    padding: 96px 24px 120px;
+  }
+
+  /* Subtle paper grain overlay */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 50;
+    opacity: 0.32;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.14'/%3E%3C/svg%3E");
+  }
+
+  /* Faint vertical spectral ink-thread running down the left margin */
+  .ink-spine {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: max(20px, calc(50vw - 380px));
+    width: 1px;
+    background: linear-gradient(
+      to bottom,
+      transparent 0%,
+      rgba(90, 42, 156, 0.28) 22%,
+      rgba(22, 122, 46, 0.34) 55%,
+      rgba(198, 78, 24, 0.28) 84%,
+      transparent 100%
+    );
+    pointer-events: none;
+  }
+
+  .corner {
+    position: fixed;
+    z-index: 20;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    line-height: 1.5;
+    text-transform: uppercase;
+    color: #151513;
+  }
+  .tl { top: calc(16px + env(safe-area-inset-top, 0px)); left: 18px; }
+  .tr { top: calc(16px + env(safe-area-inset-top, 0px)); right: 18px; display: flex; gap: 14px; align-items: center; }
+  .bl { bottom: calc(16px + env(safe-area-inset-bottom, 0px)); left: 18px; opacity: 0.55; }
+  .br { bottom: calc(16px + env(safe-area-inset-bottom, 0px)); right: 18px; opacity: 0.55; text-align: right; }
+
+  .corner a {
+    color: inherit;
+    text-decoration: none;
+    padding: 2px 4px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.35);
+    transition: border-color 0.15s ease, opacity 0.15s ease;
+  }
+  .corner a:hover {
+    border-bottom-color: #151513;
+  }
+
+  main {
+    max-width: 620px;
+    margin: 0 auto;
+    position: relative;
+    z-index: 5;
+  }
+
+  header {
+    margin-bottom: 56px;
+    padding-bottom: 28px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.18);
+  }
+
+  .doc-meta {
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.58);
+    margin-bottom: 18px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  h1 {
+    font-weight: 400;
+    font-size: clamp(32px, 5vw, 46px);
+    line-height: 1.12;
+    letter-spacing: -0.02em;
+    color: #0e0e0d;
+  }
+
+  h1 em {
+    font-style: italic;
+  }
+
+  section {
+    margin-bottom: 44px;
+    position: relative;
+  }
+
+  .sec-tag {
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: rgba(22, 118, 44, 0.88);
+    margin-bottom: 12px;
+    display: inline-block;
+  }
+
+  p {
+    font-size: 18.5px;
+    line-height: 1.68;
+    color: #1c1c19;
+    margin-bottom: 20px;
+  }
+
+  p:last-child {
+    margin-bottom: 0;
+  }
+
+  /* Annotated textbook / ink-boxed phrase (nod to _brandoneversole) */
+  .boxed {
+    display: inline;
+    padding: 1px 5px;
+    border: 1px solid rgba(198, 78, 24, 0.65);
+    background: rgba(198, 78, 24, 0.05);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .boxed-green {
+    display: inline;
+    padding: 1px 5px;
+    border: 1px solid rgba(22, 122, 46, 0.62);
+    background: rgba(22, 122, 46, 0.05);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  blockquote {
+    margin: 30px 0;
+    padding: 16px 20px;
+    border-left: 2px solid #151513;
+    background: rgba(21, 21, 19, 0.028);
+    font-size: 19.5px;
+    line-height: 1.56;
+    font-style: italic;
+    color: #0f0f0e;
+  }
+
+  .diagram {
+    margin: 34px 0;
+    padding: 18px 20px;
+    border: 1px solid rgba(21, 21, 19, 0.22);
+    background: rgba(243, 241, 234, 0.82);
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.75;
+    letter-spacing: 0.03em;
+    color: #191917;
+  }
+
+  .diagram .dim {
+    color: rgba(21, 21, 19, 0.52);
+  }
+  .diagram .accent {
+    color: #16762c;
+  }
+  .diagram .warm {
+    color: #b84514;
+  }
+
+  footer.signoff {
+    margin-top: 60px;
+    padding-top: 26px;
+    border-top: 1px solid rgba(21, 21, 19, 0.18);
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    color: rgba(21, 21, 19, 0.68);
+  }
+
+  @media (max-width: 820px) {
+    .ink-spine { display: none; }
+    body { padding: 80px 20px 96px; }
+    p { font-size: 17px; line-height: 1.64; }
+    .bl, .br { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="ink-spine"></div>
+
+<div class="corner tl">
+  <a href="/" style="border-bottom:none">NO-RAE.COM // 노래방</a>
+</div>
+
+<div class="corner tr">
+  <a href="/">[← CANVAS]</a>
+  <a href="/catalogue">[CATALOGUE]</a>
+</div>
+
+<div class="corner bl">THESIS // DOC 001</div>
+<div class="corner br">SEOUL · TOKYO · NYC</div>
+
+<main>
+  <header>
+    <div class="doc-meta">
+      <span>NORAE (노래) — THESIS</span>
+      <span>CO-EVOLUTION · ALL HUMANS</span>
+    </div>
+    <h1>Building a world where <em>all</em> of us win.</h1>
+  </header>
+
+  <section>
+    <div class="sec-tag">01 // WHY PEOPLE DISTRUST THE FUTURE</div>
+    <p>
+      Outside of a few square miles in tech, the public perception of AI is dread. And people aren’t irrational for feeling it.
+    </p>
+    <p>
+      Almost every headline, pitch deck, and benchmark has been aimed at one question: <em>how do we make businesses more lucrative by needing fewer humans?</em> In Silicon Valley, people joke darkly about escaping the <span class="boxed">“permanent underclass”</span>—as if the point of building intelligence were to pull up the ladder and leave everyone else behind.
+    </p>
+    <p>
+      When technology is framed as extraction—replacing the musician, automating away the worker, flooding culture with synthetic slop—people feel the ground shrinking beneath them. Nobody wants to live in a world optimized for margins at the expense of meaning.
+    </p>
+  </section>
+
+  <section>
+    <div class="sec-tag">02 // BRING EVERYONE</div>
+    <p>
+      We reject the premise of a permanent underclass. If the future doesn’t bring <em>all humans</em> with it—the bartender, the bedroom producer, the kid singing their lungs out at 2 a.m. with three friends—then we built the wrong future.
+    </p>
+    <blockquote>
+      Perception flips the moment people feel AI enlarging their lives and their livelihoods instead of quietly erasing them.
+    </blockquote>
+    <p>
+      Technology is at its best not when it performs humanity on our behalf, but when it builds the room where we can be <span class="boxed-green">more candid, vulnerable, and alive</span> with each other.
+    </p>
+  </section>
+
+  <section>
+    <div class="sec-tag">03 // WHY WE START WITH NORAEBANG (노래방)</div>
+    <p>
+      Growing up between Tokyo and Seoul, the karaoke room—<em>noraebang</em>, literally “song room”—was never about sounding like a record. It was one of the few physical spaces in modern life where armor comes off. You hand a microphone to a friend, cue up a track that means everything to you, and sing badly, earnestly, at full volume.
+    </p>
+    <p>
+      Yet most of the music people actually love—deep cuts, local scenes, independent artists, songs outside the top-40 catalog—doesn’t exist in karaoke rooms because producing studio-grade instrumental and syllable-true vocal guides by hand never scaled.
+    </p>
+    <p>
+      <strong>norae</strong> uses machine listening not to generate fake songs, and never to replace the singer, but to unlock <em>every real song ever recorded</em>—preserving the artist’s instrumentation, backing harmonies, and natural phrasing so anyone can step inside the music they love.
+    </p>
+
+    <div class="diagram">
+      <div><span class="dim">EXTRACTIVE AI :</span>  human art  →  model  →  <span class="warm">synthetic replacement ($0 to artist)</span></div>
+      <div><span class="accent">CO-EVOLUTION  :</span>  human art  →  norae  →  <span class="accent">shared room + new royalties to artist</span></div>
+    </div>
+
+    <p>
+      Just as importantly: every time a song is sung in a room powered by <strong>norae</strong>, <span class="boxed-green">new revenue flows back to the musicians and master holders</span> who made it—turning deep catalogs that never saw a dime of karaoke licensing into a living income stream for working artists.
+    </p>
+  </section>
+
+  <section>
+    <div class="sec-tag">04 // CO-EVOLUTION BEGINS HERE</div>
+    <p>
+      Noraebang is our first proof of a larger thesis: AI doesn’t have to compete with human expression. It can incubate more of it.
+    </p>
+    <p>
+      When machines handle the invisible acoustic craft—stem separation, phonetic timing, room-scale vocal physics—more people sing together in physical spaces, and more musicians get paid when their songs bring strangers and friends closer.
+    </p>
+    <p>
+      No permanent underclass. More rooms full of real voices. More money in the hands of the people who make culture worth living in. Co-evolution begins there.
+    </p>
+  </section>
+
+  <footer class="signoff">
+    <span>NORAE // 노래방</span>
+    <span>ALL HUMANS WIN</span>
+  </footer>
+</main>
+</body>
+</html>

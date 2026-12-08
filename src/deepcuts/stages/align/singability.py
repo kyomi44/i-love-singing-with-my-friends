@@ -325,6 +325,27 @@ def repair_pileups(
             else (max(raw_ends) if raw_ends else song_end)
         )
 
+        # Never pull a line-initial word backward across an inter-line silent pause (>=250ms)
+        # into the previous line's reverb tail.
+        if i > 0 and flat[i - 1][0] < flat[i][0] and hi - lo > 0.6 and active:
+            f_lo = max(0, int(lo / frame_s))
+            f_hi = min(len(active), int(round(hi / frame_s)))
+            min_sil_frames = max(1, int(round(0.25 / frame_s)))
+            # Find the last silent run >=250ms before the active island nearest `raw_starts[0]` (or `hi`)
+            ref_t = raw_starts[0] if raw_starts else hi
+            f_ref = min(f_hi, max(f_lo, int(round(ref_t / frame_s))))
+            sil_run = 0
+            last_sil_end: int | None = None
+            for f in range(f_lo, f_ref):
+                if not active[f]:
+                    sil_run += 1
+                    if sil_run >= min_sil_frames:
+                        last_sil_end = f + 1
+                else:
+                    sil_run = 0
+            if last_sil_end is not None and last_sil_end * frame_s < hi - 0.12:
+                lo = max(lo, last_sil_end * frame_s)
+
         # Cap overly wide open edges so a failed first/last word doesn't eat a 2-minute intro/outro.
         est_dur = sum(estimate_syllables(w.text) for w in span_words) * 0.45
         if prev_good is None and hi - lo > max(12.0, est_dur * 3.0):

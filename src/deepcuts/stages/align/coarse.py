@@ -304,6 +304,29 @@ def _match_with_asr(
             anchor_deltas.append(cluster[0][0].start - lines[li].anchor)  # type: ignore[operator]
 
     lrc_offset = round(float(statistics.median(anchor_deltas)), 3) if anchor_deltas else None
+    if lrc_offset is None and islands and all(line.anchor is not None for line in lines):
+        lrc_offset = round(
+            estimate_lrc_island_offset([float(line.anchor) for line in lines], islands),  # type: ignore[arg-type]
+            3,
+        )
+
+    # Guard against chorus-repeat steals: when >=4 lines confirm a tight, consistent LRC offset,
+    # drop weak partial ASR matches (<=2 words, sim < 0.55) that jumped >2.0s off their anchor.
+    consistent_lrc = (
+        lrc_offset is not None
+        and len(anchor_deltas) >= 4
+        and sum(1 for d in anchor_deltas if abs(d - lrc_offset) <= 1.0)
+        >= max(4, len(anchor_deltas) // 2)
+    )
+    if consistent_lrc and lrc_offset is not None:
+        for li, m in enumerate(matches):
+            if m is None or lines[li].anchor is None:
+                continue
+            if (m.text_sim or 0.0) >= 0.55 or m.matched_words >= 3:
+                continue
+            est = float(lines[li].anchor) + lrc_offset
+            if abs((m.start + pad_before) - est) > 2.0:
+                matches[li] = None
 
     # Fill any unmatched lines monotonically between their matched neighbours.
     resolved: list[LineMatch] = []

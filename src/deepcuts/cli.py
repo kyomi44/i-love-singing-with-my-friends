@@ -352,6 +352,10 @@ def report(
 
 @app.command("eval")
 def eval_cmd(
+    song: Annotated[
+        str | None,
+        typer.Argument(help="Optional song name/substring (evaluates golden spec or health checks)."),
+    ] = None,
     specs_dir: Annotated[
         Path, typer.Option("--dir", help="Directory containing golden *.json specs.")
     ] = Path("evals/golden"),
@@ -360,11 +364,19 @@ def eval_cmd(
     ] = True,
     config: ConfigOpt = None,
 ) -> None:
-    """Run golden regression evals against songs in your library."""
-    from deepcuts.evals import evaluate_song, load_golden_specs
+    """Run golden regression evals (or ad-hoc health checks for a single song) in your library."""
+    from deepcuts.evals import GoldenSpec, evaluate_song, load_golden_specs
 
     cfg = _cfg(config)
-    specs = load_golden_specs(specs_dir)
+    specs = load_golden_specs(specs_dir) if specs_dir.exists() else []
+    if song is not None:
+        q = song.lower()
+        matched_specs = [s for s in specs if q in s.song.lower()]
+        if matched_specs:
+            specs = matched_specs
+        else:
+            sd_one = _song(song, cfg)
+            specs = [GoldenSpec(song=sd_one.name)]
     if not specs:
         raise DeepcutsError(f"no golden specs found in {specs_dir}")
 

@@ -38,6 +38,7 @@ class HealthIssue:
         "jagged_word",
         "runaway_word",
         "non_monotonic",
+        "anchor_drift",
         "lead_in_backing",
     ]
     line_idx: int  # 0-based
@@ -63,8 +64,10 @@ class GoldenSpec(BaseModel):
     lines: list[GoldenLine] = Field(default_factory=list)
     max_split: int = 0
     max_crammed: int = 0
+    max_jagged: int | None = None
     max_runaway: int = 0
     max_non_monotonic: int = 0
+    max_anchor_drift: int | None = None
     max_lead_leaks: int | None = None
     """Maximum allowed lead-in-backing leaks (None = report as info/warn, don't fail)."""
 
@@ -107,17 +110,26 @@ class EvalResult:
         counts = {
             "split_line": sum(1 for x in self.issues if x.code == "split_line"),
             "crammed_line": sum(1 for x in self.issues if x.code == "crammed_line"),
+            "jagged_word": sum(1 for x in self.issues if x.code == "jagged_word"),
             "runaway_word": sum(1 for x in self.issues if x.code == "runaway_word"),
             "non_monotonic": sum(1 for x in self.issues if x.code == "non_monotonic"),
+            "anchor_drift": sum(1 for x in self.issues if x.code == "anchor_drift"),
             "lead_in_backing": sum(1 for x in self.issues if x.code == "lead_in_backing"),
         }
         if counts["split_line"] > self.spec.max_split:
             return False
         if counts["crammed_line"] > self.spec.max_crammed:
             return False
+        if self.spec.max_jagged is not None and counts["jagged_word"] > self.spec.max_jagged:
+            return False
         if counts["runaway_word"] > self.spec.max_runaway:
             return False
         if counts["non_monotonic"] > self.spec.max_non_monotonic:
+            return False
+        if (
+            self.spec.max_anchor_drift is not None
+            and counts["anchor_drift"] > self.spec.max_anchor_drift
+        ):
             return False
         return not (
             self.spec.max_lead_leaks is not None
@@ -204,6 +216,30 @@ def check_alignment(
                     )
                 )
 
+    # Anchor drift: if >=6 lines carry consistent LRC anchors (>=80% within 1.2s of median shift),
+    # flag any interior line that jumped >3.0s away from its expected shifted anchor (e.g. chorus steal).
+    anchored_pairs = [
+        (i, float(ln.start) - float(ln.anchor))
+        for i, ln in enumerate(lines)
+        if ln.start is not None and ln.anchor is not None and not (i == 0 and ln.anchor < 5.0)
+    ]
+    if len(anchored_pairs) >= 6:
+        deltas = [d for _, d in anchored_pairs]
+        med_d = statistics.median(deltas)
+        inliers = sum(1 for d in deltas if abs(d - med_d) <= 1.2)
+        if inliers / len(deltas) >= 0.80:
+            for i, d in anchored_pairs:
+                drift = d - med_d
+                if abs(drift) > 4.0:
+                    issues.append(
+                        HealthIssue(
+                            "anchor_drift",
+                            i,
+                            f"line start drifted {drift:+.2f}s from LRC consensus ({med_d:+.2f}s)",
+                            severity="warn",
+                        )
+                    )
+
     return issues
 
 
@@ -239,6 +275,30 @@ def detect_lead_routing_leaks(
                     severity="warn",
                 )
             )
+    # Anchor drift: if >=6 lines carry consistent LRC anchors (>=80% within 1.2s of median shift),
+    # flag any interior line that jumped >3.0s away from its expected shifted anchor (e.g. chorus steal).
+    anchored_pairs = [
+        (i, float(ln.start) - float(ln.anchor))
+        for i, ln in enumerate(lines)
+        if ln.start is not None and ln.anchor is not None and not (i == 0 and ln.anchor < 5.0)
+    ]
+    if len(anchored_pairs) >= 6:
+        deltas = [d for _, d in anchored_pairs]
+        med_d = statistics.median(deltas)
+        inliers = sum(1 for d in deltas if abs(d - med_d) <= 1.2)
+        if inliers / len(deltas) >= 0.80:
+            for i, d in anchored_pairs:
+                drift = d - med_d
+                if abs(drift) > 4.0:
+                    issues.append(
+                        HealthIssue(
+                            "anchor_drift",
+                            i,
+                            f"line start drifted {drift:+.2f}s from LRC consensus ({med_d:+.2f}s)",
+                            severity="warn",
+                        )
+                    )
+
     return issues
 
 

@@ -1,0 +1,837 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#f3f1ea" />
+<title>catalogue — norae</title>
+<meta name="description" content="norae · randomized archival record catalogue" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://no-rae.com/catalogue" />
+<meta property="og:title" content="catalogue — norae" />
+<meta property="og:description" content="Every song deserves a room. Randomized archival index." />
+<meta property="og:image" content="https://no-rae.com/og.jpg" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="catalogue — norae" />
+<meta name="twitter:image" content="https://no-rae.com/og.jpg" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%23f3f1ea'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' fill='%23111110' font-family='Georgia,serif' font-size='40'%3En%3C/text%3E%3C/svg%3E" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html {
+    background: #f3f1ea;
+    color: #151513;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    min-height: 100vh;
+    background-color: #f3f1ea;
+    background-image:
+      linear-gradient(to right, rgba(20, 20, 18, 0.045) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(20, 20, 18, 0.045) 1px, transparent 1px);
+    background-size: 64px 64px;
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    padding: 0 0 96px;
+    overflow-x: hidden;
+  }
+
+  /* Analog cotton paper fiber noise */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 60;
+    opacity: 0.30;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.15'/%3E%3C/svg%3E");
+  }
+
+  /* Full-viewport hairline crosshair lines tracking active / scanned specimen */
+  .crosshair-x, .crosshair-y {
+    position: fixed;
+    pointer-events: none;
+    z-index: 35;
+    background: rgba(22, 122, 46, 0.24);
+    transition: opacity 0.25s ease;
+  }
+  .crosshair-x { left: 0; right: 0; height: 1px; top: -10px; }
+  .crosshair-y { top: 0; bottom: 0; width: 1px; left: -10px; }
+
+  /* Sticky archival header bar */
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 45;
+    background: rgba(243, 241, 234, 0.90);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid rgba(21, 21, 19, 0.18);
+    padding: calc(13px + env(safe-area-inset-top, 0px)) 18px 13px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .brand-cluster {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .brand-cluster a {
+    color: #151513;
+    text-decoration: none;
+  }
+  .seed-badge {
+    color: rgba(21, 21, 19, 0.52);
+  }
+
+  .nav-cluster {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .ctrl {
+    background: none;
+    border: none;
+    color: #151513;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: uppercase;
+    text-decoration: none;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.28);
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+  .ctrl:hover, .ctrl.active {
+    border-bottom-color: #151513;
+  }
+  .ctrl.accent {
+    color: #16762c;
+    border-bottom-color: rgba(22, 118, 44, 0.45);
+  }
+  .ctrl.accent:hover {
+    border-bottom-color: #16762c;
+  }
+
+  .search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.30);
+    padding: 1px 4px;
+  }
+  .search-wrap input {
+    background: transparent;
+    border: none;
+    outline: none;
+    font: inherit;
+    color: #151513;
+    width: 138px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .search-wrap input::placeholder {
+    color: rgba(21, 21, 19, 0.42);
+  }
+
+  /* Subheader editorial strip */
+  .substrip {
+    max-width: 100%;
+    padding: 26px 18px 22px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.16);
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 20px;
+    flex-wrap: wrap;
+  }
+  .substrip h1 {
+    font-weight: 400;
+    font-size: clamp(24px, 3.2vw, 34px);
+    line-height: 1.15;
+    letter-spacing: -0.015em;
+    color: #111110;
+  }
+  .substrip h1 em {
+    font-style: italic;
+  }
+  .substrip-note {
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    line-height: 1.6;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.58);
+    max-width: 430px;
+    text-align: right;
+  }
+
+  /* ---- CONTACT SHEET GRID ---- */
+  .sheet-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+    border-left: 1px solid rgba(21, 21, 19, 0.14);
+  }
+
+  .cell {
+    position: relative;
+    border-right: 1px solid rgba(21, 21, 19, 0.14);
+    border-bottom: 1px solid rgba(21, 21, 19, 0.14);
+    padding: 10px 10px 12px;
+    cursor: crosshair;
+    background: transparent;
+    transition: background-color 0.18s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .cell-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.07em;
+    color: rgba(21, 21, 19, 0.52);
+  }
+
+  .room-code {
+    color: #151513;
+    font-weight: 500;
+  }
+
+  .seq-cluster {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch-dot {
+    width: 6px;
+    height: 6px;
+    display: inline-block;
+    border: 1px solid rgba(21, 21, 19, 0.25);
+  }
+
+  .sleeve-frame {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    overflow: hidden;
+    background: rgba(21, 21, 19, 0.05);
+    border: 1px solid rgba(21, 21, 19, 0.12);
+  }
+
+  /* Matte proof-print tonal curve: anti-glossy on paper, full pigment when scanned/hovered */
+  .sleeve-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    filter: contrast(0.94) saturate(0.80) sepia(0.06) brightness(0.97);
+    mix-blend-mode: multiply;
+    transition: filter 0.22s ease, opacity 0.3s ease;
+  }
+
+  /* CV Bounding-Box Reticle overlay when cell is scanned or hovered */
+  .cv-tag {
+    position: absolute;
+    top: 5px;
+    left: 5px;
+    z-index: 4;
+    padding: 1px 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 8.5px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    background: #c64e18;
+    color: #f3f1ea;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+  }
+
+  .cell.scanned, .cell:hover {
+    background: rgba(21, 21, 19, 0.032);
+  }
+  .cell.scanned .sleeve-frame, .cell:hover .sleeve-frame {
+    border-color: #c64e18;
+  }
+  .cell.scanned .sleeve-frame img, .cell:hover .sleeve-frame img {
+    filter: contrast(1.02) saturate(1.02) sepia(0) brightness(1.0);
+    mix-blend-mode: normal;
+  }
+  .cell.scanned .cv-tag, .cell:hover .cv-tag {
+    opacity: 1;
+  }
+  .cell.live-room .sleeve-frame {
+    border-color: #16762c;
+  }
+  .cell.live-room .cv-tag {
+    opacity: 1;
+    background: #16762c;
+    color: #f3f1ea;
+  }
+  .cell.live-room .room-code {
+    color: #16762c;
+  }
+  .cell.live-room {
+    cursor: pointer;
+    background: rgba(22, 118, 44, 0.035);
+  }
+  .cell.live-room:hover {
+    background: rgba(22, 118, 44, 0.085);
+  }
+  .cell.scanned .room-code, .cell:hover .room-code {
+    color: #c64e18;
+  }
+
+  .caption {
+    min-height: 34px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .artist {
+    font-size: 13.5px;
+    line-height: 1.22;
+    color: #121210;
+    font-weight: 500;
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .album {
+    font-size: 12.5px;
+    line-height: 1.24;
+    font-style: italic;
+    color: rgba(21, 21, 19, 0.66);
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* ---- SONGBOOK LEDGER VIEW ---- */
+  .ledger-view {
+    display: none;
+    width: 100%;
+    border-collapse: collapse;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+  }
+  body.mode-ledger .sheet-grid { display: none; }
+  body.mode-ledger .ledger-view { display: table; }
+
+  .ledger-view thead th {
+    text-align: left;
+    padding: 10px 18px;
+    font-size: 9.5px;
+    letter-spacing: 0.09em;
+    color: rgba(21, 21, 19, 0.52);
+    border-bottom: 1px solid rgba(21, 21, 19, 0.20);
+    font-weight: 400;
+  }
+  .ledger-view tbody tr {
+    border-bottom: 1px solid rgba(21, 21, 19, 0.10);
+    cursor: crosshair;
+  }
+  .ledger-view tbody tr:hover {
+    background: rgba(22, 118, 44, 0.06);
+  }
+  .ledger-view td {
+    padding: 9px 18px;
+    vertical-align: middle;
+  }
+  .ledger-view td.serif-col {
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-size: 14px;
+  }
+  .ledger-view td.italic-col {
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-style: italic;
+    font-size: 13.5px;
+    color: rgba(21, 21, 19, 0.72);
+  }
+
+  /* Floating hover loupe for Ledger mode */
+  .hover-loupe {
+    position: fixed;
+    z-index: 50;
+    width: 180px;
+    padding: 6px;
+    background: #f3f1ea;
+    border: 1px solid #151513;
+    pointer-events: none;
+    display: none;
+  }
+  .hover-loupe img {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    display: block;
+    object-fit: cover;
+  }
+  .hover-loupe .loupe-cap {
+    margin-top: 5px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #c64e18;
+  }
+
+  /* ---- TACTILE SPECIMEN INSPECTION CARD (MODAL SLIP) ---- */
+  .slip-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    background: rgba(20, 20, 18, 0.32);
+    backdrop-filter: blur(3px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .slip-backdrop.open { display: flex; }
+
+  .slip-card {
+    width: 100%;
+    max-width: 540px;
+    background: #f3f1ea;
+    border: 1px solid #151513;
+    padding: 20px;
+    display: grid;
+    grid-template-columns: 200px 1fr;
+    gap: 20px;
+    position: relative;
+  }
+  .slip-card img {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    object-fit: cover;
+    border: 1px solid rgba(21, 21, 19, 0.18);
+  }
+  .slip-info {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .slip-code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 22px;
+    letter-spacing: 0.08em;
+    color: #16762c;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.16);
+    padding-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  .slip-code span.lbl {
+    font-size: 9.5px;
+    color: rgba(21, 21, 19, 0.52);
+  }
+  .slip-artist {
+    font-size: 20px;
+    line-height: 1.2;
+    color: #111110;
+  }
+  .slip-album {
+    font-size: 16px;
+    font-style: italic;
+    color: rgba(21, 21, 19, 0.72);
+    margin-top: 3px;
+  }
+  .slip-telemetry {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px;
+    line-height: 1.65;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.64);
+    border-top: 1px solid rgba(21, 21, 19, 0.14);
+    padding-top: 8px;
+  }
+  .slip-close {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    background: none;
+    border: none;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    cursor: pointer;
+    color: #151513;
+  }
+
+  /* Bottom fixed telemetry status bar */
+  footer.status-strip {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 45;
+    background: rgba(243, 241, 234, 0.92);
+    border-top: 1px solid rgba(21, 21, 19, 0.18);
+    padding: 7px 18px calc(7px + env(safe-area-inset-bottom, 0px));
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.68);
+  }
+
+  @media (max-width: 680px) {
+    .sheet-grid { grid-template-columns: repeat(2, 1fr); }
+    .substrip-note { text-align: left; }
+    .slip-card { grid-template-columns: 1fr; max-width: 340px; }
+    .crosshair-x, .crosshair-y { display: none; }
+    .hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="crosshair-x" id="chX"></div>
+<div class="crosshair-y" id="chY"></div>
+
+<header class="topbar">
+  <div class="brand-cluster">
+    <a href="/">NO-RAE.COM // 노래방</a>
+    <span class="seed-badge" id="seedEl">SEED // 0x000000</span>
+  </div>
+  <div class="nav-cluster">
+    <div class="search-wrap">
+      <span style="opacity:0.45">/</span>
+      <input id="filterIn" type="text" placeholder="ARTIST OR CODE" autocomplete="off" spellcheck="false" />
+    </div>
+    <button class="ctrl accent" id="shuffleBtn">[SHUFFLE]</button>
+    <button class="ctrl active" id="viewSheetBtn">[SHEET]</button>
+    <button class="ctrl" id="viewLedgerBtn">[LEDGER]</button>
+    <a class="ctrl" href="/thesis">[THESIS]</a>
+    <a class="ctrl" href="/">[← CANVAS]</a>
+  </div>
+</header>
+
+<section class="substrip">
+  <div>
+    <h1>Every song deserves a <em>room</em>.</h1>
+  </div>
+  <div class="substrip-note">
+    UNRANKED ARCHIVAL SONGBOOK · ORDER RANDOMIZED ON EVERY VISIT<br/>
+    <span id="countLabel">171 RECORDS INDEXED</span> · NO TOP-40 BIAS
+  </div>
+</section>
+
+<main>
+  <div class="sheet-grid" id="sheetGrid"></div>
+
+  <table class="ledger-view" id="ledgerTable">
+    <thead>
+      <tr>
+        <th>ROOM CODE</th>
+        <th class="hide-sm">SEQ</th>
+        <th>ARTIST</th>
+        <th>RECORD</th>
+        <th class="hide-sm">INDEXED TRACK / STATUS</th>
+      </tr>
+    </thead>
+    <tbody id="ledgerBody"></tbody>
+  </table>
+</main>
+
+<div class="hover-loupe" id="hoverLoupe">
+  <img id="loupeImg" src="" alt="" />
+  <div class="loupe-cap" id="loupeCap"></div>
+</div>
+
+<div class="slip-backdrop" id="slipBackdrop">
+  <div class="slip-card" id="slipCard">
+    <button class="slip-close" id="slipClose">[ESC]</button>
+    <img id="slipImg" src="" alt="" />
+    <div class="slip-info">
+      <div>
+        <div class="slip-code">
+          <span id="slipCode">#00000</span>
+          <span class="lbl">ROOM CODE</span>
+        </div>
+        <div class="slip-artist" id="slipArtist" style="margin-top:12px"></div>
+        <div class="slip-album" id="slipAlbum"></div>
+      </div>
+      <div class="slip-telemetry" id="slipMeta"></div>
+    </div>
+  </div>
+</div>
+
+<footer class="status-strip">
+  <span id="scannerReadout">SCANNER // IDLE</span>
+  <span>ALL HUMANS · ARTIST ROYALTY ELIGIBLE</span>
+</footer>
+
+<script>
+const CATALOGUE = [{"id":"c001","code":"37995","artist":"Babyfather","album":"icl","track":"","swatch":"#b7c3ca","lum":219},{"id":"c002","code":"36535","artist":"Boris","album":"Boris at Last - Feedbacker","track":"Feedbacker, Pt. 1","swatch":"#3b261c","lum":200},{"id":"c003","code":"19643","artist":"Dean Blunt","album":"lucre","track":"","swatch":"#6b5e00","lum":94},{"id":"c004","code":"30829","artist":"Geese","album":"Getting Killed","track":"","swatch":"#377fba","lum":186},{"id":"c005","code":"83782","artist":"EXUM","album":"In Russia. A is a 9","track":"","swatch":"#765326","lum":143},{"id":"c006","code":"47675","artist":"Godspeed You! Black Emperor","album":"Lift Your Skinny Fists Like Antennas to Heaven","track":"Sleep","swatch":"#8a4d42","lum":109},{"id":"c007","code":"70598","artist":"Slauson Malone 1","album":"EXCELSIOR","track":"","swatch":"#8d9084","lum":144},{"id":"c008","code":"74431","artist":"Current Joys","album":"Wild Heart","track":"","swatch":"#693c3e","lum":97},{"id":"c009","code":"23232","artist":"Slint","album":"Spiderland","track":"Good Morning, Captain","swatch":"#3e3d3a","lum":109},{"id":"c010","code":"33785","artist":"Far East Movement","album":"Free Wired","track":"","swatch":"#381801","lum":130},{"id":"c011","code":"41960","artist":"Unwound","album":"Leaves Turn Inside You","track":"Below the Salt","swatch":"#2d2a21","lum":41},{"id":"c012","code":"68729","artist":"ear","album":"The Most Dear and The Future","track":"","swatch":"#301304","lum":86},{"id":"c013","code":"77084","artist":"The Microphones","album":"The Glow, Pt. 2","track":"The Glow, Pt. 2","swatch":"#2f4454","lum":146},{"id":"c014","code":"95335","artist":"Boris","album":"flood","track":"flood","swatch":"#1f77a7","lum":122},{"id":"c015","code":"65750","artist":"Frog","album":"Count Bateman","track":"","swatch":"#192621","lum":105},{"id":"c016","code":"37872","artist":"my bloody valentine","album":"loveless","track":"sometimes","swatch":"#301008","lum":87},{"id":"c017","code":"98103","artist":"Candy Claws","album":"Ceres & Calypso in the Deep Time","track":"Fell in Love (At the Water)","swatch":"#a79f68","lum":181},{"id":"c018","code":"20596","artist":"spirit blue","album":"ps — dm","track":"","swatch":"#b2aeab","lum":230},{"id":"c019","code":"35833","artist":"Sweet Trip","album":"Velocity: Design: Comfort.","track":"Chocolate Matter","swatch":"#454377","lum":159},{"id":"c020","code":"68130","artist":"Led Zeppelin","album":"Led Zeppelin IV (Remaster)","track":"When the Levee Breaks - Remaster","swatch":"#60574c","lum":150},{"id":"c021","code":"93039","artist":"mark william lewis","album":"Mark William Lewis (Deluxe)","track":"","swatch":"#1e1c1b","lum":42},{"id":"c022","code":"84155","artist":"Bladee","album":"333","track":"","swatch":"#928658","lum":180},{"id":"c023","code":"93349","artist":"Joy Division","album":"Closer (Collector's Edition)","track":"Twenty Four Hours - 2007 Remaster","swatch":"#262628","lum":195},{"id":"c024","code":"67920","artist":"Aphex Twin","album":"Selected Ambient Works Volume II (Expanded Edition)","track":"","swatch":"#78370f","lum":102},{"id":"c025","code":"48841","artist":"Burzum","album":"Filosofem","track":"Dunkelheit","swatch":"#262211","lum":135},{"id":"c026","code":"35635","artist":"Pink Floyd","album":"Animals","track":"Dogs","swatch":"#0c1935","lum":64},{"id":"c027","code":"21455","artist":"tomcbumpz","album":"don't look down","track":"","swatch":"#fdfdfd","lum":202},{"id":"c028","code":"49401","artist":"Electric Wizard","album":"Dopethrone","track":"Funeralopolis","swatch":"#1a2020","lum":97},{"id":"c029","code":"58146","artist":"Wilco","album":"Yankee Hotel Foxtrot","track":"","swatch":"#51442f","lum":150},{"id":"c030","code":"66052","artist":"Unwound","album":"Repetition","track":"Lady Elect","swatch":"#221c18","lum":53},{"id":"c031","code":"39889","artist":"You'll Never Get to Heaven","album":"Wave Your Moonlight Hat For The Snowfall Train","track":"","swatch":"#422f00","lum":125},{"id":"c032","code":"28750","artist":"King Crimson","album":"Red (Expanded & Remastered Original Album Mix)","track":"Starless","swatch":"#1f1e18","lum":20},{"id":"c033","code":"80078","artist":"Death","album":"Symbolic (Remastered Version)","track":"Crystal Mountain","swatch":"#4b171e","lum":114},{"id":"c034","code":"32198","artist":"Aphex Twin","album":"Selected Ambient Works 85-92","track":"Xtal","swatch":"#fbfbfb","lum":179},{"id":"c035","code":"21927","artist":"Enjoy","album":"Deep Cuts (2011-2014)","track":"","swatch":"#1f1c10","lum":202},{"id":"c036","code":"42995","artist":"Björk","album":"Vespertine","track":"It's Not Up To You","swatch":"#545653","lum":159},{"id":"c037","code":"67591","artist":"You'll Never Get to Heaven","album":"Images","track":"","swatch":"#7ea9cb","lum":204},{"id":"c038","code":"42977","artist":"Belle and Sebastian","album":"The Boy With The Arab Strap","track":"","swatch":"#005a3f","lum":71},{"id":"c039","code":"37974","artist":"Sunny Day Real Estate","album":"Diary (Remastered and Expanded Edition)","track":"Seven - Remastered","swatch":"#7a502c","lum":107},{"id":"c040","code":"64282","artist":"Radiohead","album":"In Rainbows","track":"Reckoner","swatch":"#864200","lum":80},{"id":"c041","code":"32807","artist":"The Crying Nudes","album":"patty hearst","track":"","swatch":"#5a4f48","lum":161},{"id":"c042","code":"43974","artist":"Alice In Chains","album":"Jar Of Flies","track":"Rotten Apple","swatch":"#4d1209","lum":102},{"id":"c043","code":"33786","artist":"Failure","album":"Fantastic Planet","track":"Another Space Song","swatch":"#2c1f08","lum":96},{"id":"c044","code":"15462","artist":"HYUKOH","album":"AAA","track":"","swatch":"#584f44","lum":143},{"id":"c045","code":"70803","artist":"New Order","album":"Power Corruption and Lies","track":"Age of Consent - 2015 Remaster","swatch":"#43332a","lum":95},{"id":"c046","code":"94619","artist":"The Cure","album":"Disintegration (Deluxe Edition)","track":"Disintegration - Remastered","swatch":"#262116","lum":92},{"id":"c047","code":"68419","artist":"The Feminine Complex","album":"Livin' Love","track":"","swatch":"#351617","lum":127},{"id":"c048","code":"70054","artist":"Mineral","album":"The Power Of Failing","track":"Gloria","swatch":"#4c7897","lum":207},{"id":"c049","code":"97152","artist":"Halftribe","album":"For The Summer, Or Forever","track":"","swatch":"#4a3a26","lum":77},{"id":"c050","code":"24240","artist":"Portishead","album":"Dummy","track":"Roads","swatch":"#002361","lum":44},{"id":"c051","code":"31001","artist":"American Football","album":"American Football","track":"Never Meant","swatch":"#333d29","lum":96},{"id":"c052","code":"23771","artist":"sadie","album":"Better Angels","track":"","swatch":"#76818f","lum":136},{"id":"c053","code":"54908","artist":"Hum","album":"You'd Prefer An Astronaut","track":"I Hate It Too","swatch":"#53ee74","lum":178},{"id":"c054","code":"47760","artist":"Songs: Ohia, Jason Molina","album":"Magnolia Electric Co. (Deluxe Edition)","track":"Farewell Transmission","swatch":"#22337a","lum":113},{"id":"c055","code":"13018","artist":"Chanel Beads","album":"Your Day Will Come","track":"","swatch":"#1f1c13","lum":143},{"id":"c056","code":"76964","artist":"Ninajirachi","album":"I Love My Computer","track":"Infohazard","swatch":"#54657d","lum":119},{"id":"c057","code":"33061","artist":"Radiohead","album":"Hail To the Thief","track":"There, There","swatch":"#714b28","lum":120},{"id":"c058","code":"97969","artist":"The Smiths","album":"The Queen Is Dead","track":"","swatch":"#2e4134","lum":77},{"id":"c059","code":"42651","artist":"Champion Trees","album":"A Duck's Water Off My Back","track":"","swatch":"#5d2602","lum":146},{"id":"c060","code":"11904","artist":"Nas","album":"Illmatic","track":"It Ain't Hard to Tell","swatch":"#753a2c","lum":91},{"id":"c061","code":"49553","artist":"Current Joys","album":"Kids","track":"","swatch":"#523d1e","lum":60},{"id":"c062","code":"35459","artist":"Title Fight","album":"The Last Thing You Forget","track":"Symmetry","swatch":"#002e3c","lum":60},{"id":"c063","code":"57802","artist":"Neutral Milk Hotel","album":"In the Aeroplane Over the Sea","track":"In the Aeroplane Over the Sea","swatch":"#5f2c11","lum":154},{"id":"c064","code":"72378","artist":"Cocteau Twins","album":"Heaven or Las Vegas","track":"Frou-frou Foxes in Midsummer Fires","swatch":"#e93718","lum":91},{"id":"c065","code":"91873","artist":"Mietze Conte","album":"wufwufwuf","track":"","swatch":"#292822","lum":199},{"id":"c066","code":"56957","artist":"Death Grips","album":"The Money Store","track":"Hacker","swatch":"#252322","lum":170},{"id":"c067","code":"45809","artist":"VOIDKRUZER","album":"Prayer Instrumental","track":"","swatch":"#291e14","lum":124},{"id":"c068","code":"16399","artist":"Depeche Mode","album":"Violator | The 12\" Singles","track":"Enjoy the Silence","swatch":"#5d000b","lum":70},{"id":"c069","code":"48329","artist":"Fontaines D.C","album":"Skinty Fia","track":"","swatch":"#410c00","lum":49},{"id":"c070","code":"78381","artist":"Fiona Apple","album":"When The Pawn...","track":"Paper Bag","swatch":"#7b0100","lum":36},{"id":"c071","code":"20804","artist":"Carissa's Wierd","album":"Songs About Leaving","track":"They'll Only Miss You When You Leave","swatch":"#d2611c","lum":72},{"id":"c072","code":"64420","artist":"Electrelane","album":"The Power Out","track":"","swatch":"#d0b354","lum":161},{"id":"c073","code":"68864","artist":"LSD and the Search for God","album":"LSD and the Search for God","track":"Starting Over","swatch":"#1e0000","lum":49},{"id":"c074","code":"91247","artist":"Have A Nice Life","album":"Deathconsciousness","track":"Bloodhail","swatch":"#582e00","lum":53},{"id":"c075","code":"94610","artist":"Lock 'N Load","album":"Blow Ya Mind (Club Caviar Remix)","track":"","swatch":"#316d52","lum":122},{"id":"c076","code":"34963","artist":"Kate Bush","album":"Hounds Of Love","track":"Cloudbusting","swatch":"#3f1935","lum":206},{"id":"c077","code":"77259","artist":"Oxis","album":"Oxis 9","track":"","swatch":"#111a22","lum":8},{"id":"c078","code":"65936","artist":"Björk","album":"Homogenic","track":"Jóga","swatch":"#5e202e","lum":145},{"id":"c079","code":"88226","artist":"Slauson Malone 1","album":"A Quiet Farwell, 2016–2018 (Crater Speak)","track":"","swatch":"#775937","lum":182},{"id":"c080","code":"80414","artist":"Astrid Sonne","album":"Great Doubt EDITS","track":"","swatch":"#2d2d2d","lum":113},{"id":"c081","code":"69906","artist":"Sunny Day Real Estate","album":"How It Feels To Be Something On","track":"Pillars","swatch":"#6b342a","lum":69},{"id":"c082","code":"86474","artist":"At the Drive-In","album":"Relationship of Command","track":"Invalid Litter Dept.","swatch":"#2e2200","lum":124},{"id":"c083","code":"75672","artist":"The Strokes","album":"Room On Fire","track":"","swatch":"#422500","lum":56},{"id":"c084","code":"48437","artist":"Iceage","album":"Plowing Into the Field of Love","track":"Plowing Into the Field of Love","swatch":"#36200f","lum":89},{"id":"c085","code":"15134","artist":"Operelly","album":"My Bell Rings","track":"","swatch":"#2d1e19","lum":112},{"id":"c086","code":"57687","artist":"ML Buch","album":"Suntub","track":"","swatch":"#412616","lum":181},{"id":"c087","code":"53404","artist":"Title Fight","album":"Shed","track":"You Can't Say Kingston Doesn't Love You","swatch":"#133bbb","lum":97},{"id":"c088","code":"92457","artist":"Geese","album":"3D Country","track":"2122","swatch":"#006fa8","lum":104},{"id":"c089","code":"93007","artist":"David Bowie","album":"The Rise and Fall of Ziggy Stardust and the Spiders from Mars (2012 Remaster)","track":"Five Years - 2012 Remaster","swatch":"#261604","lum":44},{"id":"c090","code":"99285","artist":"Electrelane","album":"I Want to Be the President","track":"","swatch":"#947662","lum":167},{"id":"c091","code":"23590","artist":"Elliott Smith","album":"Either/Or","track":"Rose Parade","swatch":"#11414c","lum":99},{"id":"c092","code":"56271","artist":"Death","album":"Leprosy (Deluxe Reissue)","track":"Pull the Plug","swatch":"#af3e65","lum":130},{"id":"c093","code":"35277","artist":"Pink Floyd","album":"Wish You Were Here","track":"Wish You Were Here","swatch":"#bbcbe4","lum":215},{"id":"c094","code":"54767","artist":"The Strokes","album":"Future Present Past","track":"","swatch":"#d47c43","lum":216},{"id":"c095","code":"62219","artist":"Mount Eerie","album":"Dawn","track":"Woolly Mammoth's Mighty Absence","swatch":"#d8d8d8","lum":243},{"id":"c096","code":"28887","artist":"Yo La Tengo","album":"And Then Nothing Turned Itself Inside-Out","track":"","swatch":"#0d2a3c","lum":42},{"id":"c097","code":"50613","artist":"Boris","album":"Pink","track":"Just Abandoned Myself","swatch":"#d8007a","lum":94},{"id":"c098","code":"29709","artist":"HYUKOH","album":"22","track":"","swatch":"#1a0105","lum":108},{"id":"c099","code":"31584","artist":"Joy Division","album":"Unknown Pleasures","track":"New Dawn Fades - 2019 Digital Master","swatch":"#00111c","lum":28},{"id":"c100","code":"31625","artist":"Operelly","album":"Encyclopedia","track":"","swatch":"#282828","lum":67},{"id":"c101","code":"29438","artist":"Bowery Electric","album":"Beat","track":"","swatch":"#534f20","lum":85},{"id":"c102","code":"18814","artist":"LCD Soundsystem","album":"This Is Happening","track":"Dance Yrself Clean","swatch":"#0c181a","lum":145},{"id":"c103","code":"13018","artist":"Chanel Beads","album":"Your Day Will Come","track":"","swatch":"#303030","lum":83},{"id":"c104","code":"25684","artist":"Mineral","album":"EndSerenading","track":"Unfinished","swatch":"#305b2a","lum":97},{"id":"c105","code":"44336","artist":"Sigur Rós","album":"Ágætis byrjun","track":"Svefn-g-englar","swatch":"#001642","lum":33},{"id":"c106","code":"37533","artist":"james K","album":"Friend","track":"","swatch":"#d782a7","lum":206},{"id":"c107","code":"15955","artist":"Newfound Interest in Connecticut","album":"Tell Me About the Long Dark Path Home","track":"I Can Hear Your Footsteps Just Outside Camp - Sah, Sah, Sah…","swatch":"#181b16","lum":146},{"id":"c108","code":"30576","artist":"Black Country, New Road","album":"Ants From Up There","track":"The Place Where He Inserted the Blade","swatch":"#97622f","lum":125},{"id":"c109","code":"94713","artist":"Crack Cloud","album":"Crack Cloud","track":"","swatch":"#775653","lum":93},{"id":"c110","code":"75636","artist":"Title Fight","album":"Floral Green","track":"Numb, But I Still Feel It","swatch":"#162211","lum":157},{"id":"c111","code":"77346","artist":"Tracy","album":"Mary Anne","track":"","swatch":"#99674b","lum":96},{"id":"c112","code":"29827","artist":"Slowdive","album":"Souvlaki","track":"Souvlaki Space Station","swatch":"#272613","lum":95},{"id":"c113","code":"68851","artist":"Sweet Trip","album":"You Will Never Know Why (2021 Remaster)","track":"Air Supply - 2021 Remaster","swatch":"#f4f4f4","lum":242},{"id":"c114","code":"38540","artist":"Rx Papi","album":"Foreign Exchange","track":"","swatch":"#6e84b7","lum":237},{"id":"c115","code":"89421","artist":"Unwound","album":"Fake Train","track":"Valentine Card","swatch":"#421200","lum":112},{"id":"c116","code":"28766","artist":"CCFX","album":"CCFX EP","track":"","swatch":"#211203","lum":58},{"id":"c117","code":"30879","artist":"fakemink","album":"The Boy who cried Terrified","track":"","swatch":"#3d000d","lum":72},{"id":"c118","code":"73545","artist":"TOOL","album":"Ænima","track":"Stinkfist","swatch":"#08121c","lum":77},{"id":"c119","code":"43640","artist":"Third Eye Blind","album":"Third Eye Blind","track":"Semi-Charmed Life","swatch":"#680000","lum":42},{"id":"c120","code":"62558","artist":"Deftones","album":"White Pony","track":"Digital Bath","swatch":"#fdfdfd","lum":250},{"id":"c121","code":"27668","artist":"Pixies","album":"Doolittle","track":"Debaser","swatch":"#5a4223","lum":94},{"id":"c122","code":"47427","artist":"Sweeping Promises","album":"Pain Without a Touch","track":"","swatch":"#837f7a","lum":187},{"id":"c123","code":"44119","artist":"Talk Talk","album":"Laughing Stock","track":"Ascension Day","swatch":"#43547c","lum":153},{"id":"c124","code":"63163","artist":"Happyness","album":"Weird Little Birthday","track":"","swatch":"#7f3f28","lum":156},{"id":"c125","code":"34472","artist":"R.E.M.","album":"Automatic For The People","track":"Find The River","swatch":"#171e1b","lum":86},{"id":"c126","code":"99979","artist":"Massive Attack, Sarah Jay Hawley","album":"Mezzanine","track":"Dissolved Girl","swatch":"#1e191a","lum":141},{"id":"c127","code":"77730","artist":"Slauson Malone 1","album":"Vergangenheitsbewältigung (Crater Speak)","track":"","swatch":"#452112","lum":72},{"id":"c128","code":"41717","artist":"Belle and Sebastian","album":"If You're Feeling Sinister","track":"","swatch":"#3c0100","lum":69},{"id":"c129","code":"16932","artist":"TOOL","album":"Lateralus","track":"Lateralus","swatch":"#251413","lum":76},{"id":"c130","code":"64698","artist":"JPEGMAFIA","album":"OFFLINE!","track":"HAZARD DUTY PAY!","swatch":"#230300","lum":61},{"id":"c131","code":"22711","artist":"Boy Harsher","album":"The Runner (Original Soundtrack)","track":"","swatch":"#2a1c00","lum":41},{"id":"c132","code":"43331","artist":"Far Apart","album":"Hazel (2024 Remaster)","track":"Hazel - 2024 Remaster","swatch":"#003ec2","lum":190},{"id":"c133","code":"68213","artist":"Portishead","album":"Third","track":"The Rip","swatch":"#004f5b","lum":97},{"id":"c134","code":"39800","artist":"The Garden","album":"Mirror Might Steal Your Charm","track":"","swatch":"#200f00","lum":133},{"id":"c135","code":"35730","artist":"Mount Eerie","album":"I Walk","track":"I Walk","swatch":"#112d38","lum":116},{"id":"c136","code":"80464","artist":"Mouseatouille","album":"DJ Set","track":"","swatch":"#b98f6d","lum":224},{"id":"c137","code":"56140","artist":"The Smashing Pumpkins","album":"Siamese Dream (Deluxe Edition)","track":"Mayonaise - 2011 Remaster","swatch":"#e55b21","lum":117},{"id":"c138","code":"64188","artist":"Ms. Lauryn Hill","album":"The Miseducation of Lauryn Hill","track":"","swatch":"#924a29","lum":130},{"id":"c139","code":"68862","artist":"The Doors","album":"The Doors","track":"The End","swatch":"#313b13","lum":70},{"id":"c140","code":"31916","artist":"Aili & Orson","album":"Dansu EP (Japan Edition)","track":"","swatch":"#7b716b","lum":213},{"id":"c141","code":"69856","artist":"Nujabes, Shing02","album":"Luv(sic) Hexalogy","track":"Luv (sic.) pt3 (feat. Shing02)","swatch":"#b0a76c","lum":203},{"id":"c142","code":"52599","artist":"Dean Blunt","album":"tears on his rings and chains","track":"","swatch":"#930408","lum":75},{"id":"c143","code":"11860","artist":"Nirvana","album":"Nirvana","track":"You Know You're Right","swatch":"#1f2120","lum":5},{"id":"c144","code":"65348","artist":"Mazzy Star","album":"Among My Swan","track":"Roseblood","swatch":"#1a3150","lum":47},{"id":"c145","code":"92633","artist":"MF DOOM, Pebbles The Invisible Girl","album":"Operation: Doomsday (Complete)","track":"Doomsday","swatch":"#962c38","lum":95},{"id":"c146","code":"20055","artist":"betcover!!","album":"時間","track":"","swatch":"#09121a","lum":84},{"id":"c147","code":"55062","artist":"Cryptopsy","album":"None So Vile","track":"Phobophile","swatch":"#1c0f00","lum":69},{"id":"c148","code":"50575","artist":"Camera Obscura","album":"Let's Get Out Of This Country","track":"","swatch":"#4f2a1b","lum":109},{"id":"c149","code":"34740","artist":"Mobb Deep","album":"The Infamous","track":"Shook Ones, Pt. II","swatch":"#210600","lum":63},{"id":"c150","code":"43639","artist":"Katie Fash","album":"Again (from The Drama)","track":"","swatch":"#81827f","lum":182},{"id":"c151","code":"93225","artist":"Paysage D'Hiver","album":"Paysage d'hiver","track":"Welt aus Eis","swatch":"#adadad","lum":145},{"id":"c152","code":"21689","artist":"Princess Demeny","album":"New York Grief","track":"","swatch":"#2f0b33","lum":105},{"id":"c153","code":"95570","artist":"The Strokes","album":"Is This It","track":"Hard To Explain","swatch":"#3f3531","lum":205},{"id":"c154","code":"79462","artist":"Cameron Winter","album":"Heavy Metal","track":"Drinking Age","swatch":"#331a16","lum":94},{"id":"c155","code":"65210","artist":"Chanel Beads","album":"Ef","track":"","swatch":"#a28584","lum":177},{"id":"c156","code":"56731","artist":"Nick Drake","album":"Pink Moon","track":"Things Behind The Sun","swatch":"#2e7a75","lum":81},{"id":"c157","code":"95570","artist":"The Strokes","album":"Is This It","track":"","swatch":"#2985a1","lum":134},{"id":"c158","code":"35536","artist":"LUCY (Cooper B. Handy)","album":"Devoted","track":"","swatch":"#ababab","lum":232},{"id":"c159","code":"17923","artist":"Talking Heads","album":"Remain in Light","track":"The Great Curve","swatch":"#a4272a","lum":88},{"id":"c160","code":"74015","artist":"Sade","album":"The Best of Sade","track":"Kiss of Life","swatch":"#211c2d","lum":141},{"id":"c161","code":"60039","artist":"Dean Blunt","album":"BLACK METAL","track":"","swatch":"#000000","lum":1},{"id":"c162","code":"27627","artist":"Oakwood","album":"Summer","track":"I'm Still Cheering For The 1980 U.S. Hockey Team","swatch":"#443816","lum":93},{"id":"c163","code":"51846","artist":"King Geedorah","album":"Take Me To Your Leader","track":"Fazers","swatch":"#d01716","lum":209},{"id":"c164","code":"92917","artist":"The Strokes","album":"The New Abnormal","track":"Ode To The Mets","swatch":"#117796","lum":124},{"id":"c165","code":"12293","artist":"Crowbar","album":"Sonic Excess In Its Purest Form","track":"REPULSIVE IN ITS SPLENDID BEAUTY","swatch":"#011c37","lum":34},{"id":"c166","code":"41817","artist":"Cocteau Twins, Harold Budd","album":"The Moon and the Melodies","track":"Sea, Swallow Me","swatch":"#221a19","lum":70},{"id":"c167","code":"69382","artist":"Jeff Buckley","album":"Grace","track":"Mojo Pin","swatch":"#25120f","lum":80},{"id":"c168","code":"85284","artist":"No Doubt","album":"Tragic Kingdom","track":"Don't Speak","swatch":"#365d7d","lum":118},{"id":"c169","code":"54242","artist":"Phoebe Bridgers","album":"Stranger in the Alps (Deluxe Edition)","track":"Motion Sickness","swatch":"#0a3756","lum":136},{"id":"c170","code":"25333","artist":"Interpol","album":"Turn On The Bright Lights","track":"Obstacle 1","swatch":"#1b0000","lum":20},{"id":"c171","code":"30243","artist":"Cindy Lee","album":"Diamond Jubilee","track":"","swatch":"#745d4b","lum":130}];
+const CV_TAGS = [
+  "VOX_ISO 0.99", "F0_LOCK 0.96", "MELISMA_OK", "DEEP_CUT",
+  "STEM_4CH", "ROOM_READY", "SYLLABLE_DP", "ANALOG_MASTER"
+];
+
+let currentList = [];
+let scanIdx = 0;
+let lastPointerTime = 0;
+
+function cryptoRandomInt(max) {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] % max;
+}
+
+// True cryptographic Fisher-Yates shuffle on every load & [SHUFFLE] click
+function shuffleCatalogue() {
+  const copy = CATALOGUE.slice();
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = cryptoRandomInt(i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  // Float playable demo (Cindy Lee — Diamond Jubilee, c171) into a random slot in top 7 so it's always discoverable above the fold
+  const djIdx = copy.findIndex((x) => x.id === "c171");
+  if (djIdx > 6) {
+    const targetSlot = cryptoRandomInt(7);
+    const tmp = copy[targetSlot];
+    copy[targetSlot] = copy[djIdx];
+    copy[djIdx] = tmp;
+  }
+  const seedHex = Array.from(crypto.getRandomValues(new Uint8Array(3)))
+    .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  document.getElementById("seedEl").textContent = `SEED // 0x${seedHex}`;
+  return copy;
+}
+
+const sheetGrid = document.getElementById("sheetGrid");
+const ledgerBody = document.getElementById("ledgerBody");
+const countLabel = document.getElementById("countLabel");
+const scannerReadout = document.getElementById("scannerReadout");
+const chX = document.getElementById("chX");
+const chY = document.getElementById("chY");
+const hoverLoupe = document.getElementById("hoverLoupe");
+const loupeImg = document.getElementById("loupeImg");
+const loupeCap = document.getElementById("loupeCap");
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function render(list) {
+  countLabel.textContent = `${list.length} RECORDS INDEXED`;
+  const total = String(list.length).padStart(3, "0");
+
+  // Contact sheet cells
+  sheetGrid.innerHTML = list.map((item, idx) => {
+    const seq = String(idx + 1).padStart(3, "0");
+    const isLive = item.id === "c171";
+    const tag = isLive ? "● ENTER ROOM →" : CV_TAGS[(parseInt(item.code, 10) + idx) % CV_TAGS.length];
+    return `<article class="cell${isLive ? " live-room" : ""}" data-idx="${idx}">
+      <div class="cell-meta">
+        <span class="room-code">#${item.code}</span>
+        <span class="seq-cluster">
+          <span>${seq}/${total}</span>
+          <span class="swatch-dot" style="background:${item.swatch}"></span>
+        </span>
+      </div>
+      <div class="sleeve-frame">
+        <span class="cv-tag">${tag}</span>
+        <img src="/covers/${item.id}.webp" alt="${escapeHtml(item.artist)} — ${escapeHtml(item.album)}" loading="lazy" decoding="async" />
+      </div>
+      <div class="caption">
+        <div class="artist">${escapeHtml(item.artist)}</div>
+        <div class="album">${escapeHtml(item.album)}</div>
+      </div>
+    </article>`;
+  }).join("");
+
+  // Songbook ledger rows
+  ledgerBody.innerHTML = list.map((item, idx) => {
+    const seq = String(idx + 1).padStart(3, "0");
+    const isLive = item.id === "c171";
+    const trackInfo = isLive
+      ? `<span style="color:#16762c;font-weight:600">● ENTER 3-STEM ROOM →</span>`
+      : (item.track ? `"${escapeHtml(item.track)}"` : "FULL ALBUM INDEX");
+    return `<tr data-idx="${idx}"${isLive ? ' style="background:rgba(22,118,44,0.06);cursor:pointer"' : ""}>
+      <td style="color:#16762c">#${item.code}</td>
+      <td class="hide-sm" style="opacity:0.48">${seq}</td>
+      <td class="serif-col">${escapeHtml(item.artist)}</td>
+      <td class="italic-col">${escapeHtml(item.album)}</td>
+      <td class="hide-sm" style="opacity:${isLive ? "1" : "0.58"}">${trackInfo}</td>
+    </tr>`;
+  }).join("");
+}
+
+function openSlip(item, idx) {
+  document.getElementById("slipImg").src = `/covers/${item.id}.webp`;
+  document.getElementById("slipCode").textContent = `#${item.code}`;
+  document.getElementById("slipArtist").textContent = item.artist;
+  document.getElementById("slipAlbum").textContent = item.album;
+  const trackLine = item.track ? `ANCHOR TRACK : ${item.track}<br/>` : "";
+  document.getElementById("slipMeta").innerHTML =
+    `${trackLine}RANDOMIZED SEQ : ${String(idx + 1).padStart(3, "0")} / ${String(currentList.length).padStart(3, "0")}<br/>` +
+    `PIGMENT SWATCH : <span style="color:${item.swatch}">■</span> ${item.swatch.toUpperCase()} (LUM ${item.lum})<br/>` +
+    `LIVE DEMO ROOM : <a href="/room/diamond-jubilee" style="color:#16762c">#30243 CINDY LEE — DIAMOND JUBILEE →</a>`;
+  document.getElementById("slipBackdrop").classList.add("open");
+}
+
+sheetGrid.addEventListener("mouseover", (e) => {
+  const cell = e.target.closest(".cell");
+  if (!cell) return;
+  lastPointerTime = performance.now();
+  document.querySelectorAll(".cell.scanned").forEach((el) => el.classList.remove("scanned"));
+  const idx = Number(cell.dataset.idx);
+  const item = currentList[idx];
+  if (item) {
+    scannerReadout.textContent = `LOCK // #${item.code} · ${item.artist.toUpperCase()} — ${item.album.toUpperCase()}`;
+  }
+});
+
+sheetGrid.addEventListener("click", (e) => {
+  const cell = e.target.closest(".cell");
+  if (!cell) return;
+  const idx = Number(cell.dataset.idx);
+  const item = currentList[idx];
+  if (!item) return;
+  if (item.id === "c171") {
+    window.location.href = "/room/diamond-jubilee";
+    return;
+  }
+  openSlip(item, idx);
+});
+
+ledgerBody.addEventListener("mousemove", (e) => {
+  const row = e.target.closest("tr");
+  if (!row) return;
+  const idx = Number(row.dataset.idx);
+  const item = currentList[idx];
+  if (!item) return;
+  hoverLoupe.style.display = "block";
+  hoverLoupe.style.left = Math.min(window.innerWidth - 200, e.clientX + 22) + "px";
+  hoverLoupe.style.top = Math.max(60, Math.min(window.innerHeight - 230, e.clientY - 90)) + "px";
+  const want = `/covers/${item.id}.webp`;
+  if (!loupeImg.src.endsWith(want)) loupeImg.src = want;
+  loupeCap.textContent = `#${item.code} · ${item.swatch}`;
+  scannerReadout.textContent = `LOCK // #${item.code} · ${item.artist.toUpperCase()} — ${item.album.toUpperCase()}`;
+});
+ledgerBody.addEventListener("mouseleave", () => { hoverLoupe.style.display = "none"; });
+ledgerBody.addEventListener("click", (e) => {
+  const row = e.target.closest("tr");
+  if (!row) return;
+  const idx = Number(row.dataset.idx);
+  const item = currentList[idx];
+  if (!item) return;
+  if (item.id === "c171") {
+    window.location.href = "/room/diamond-jubilee";
+    return;
+  }
+  openSlip(item, idx);
+});
+
+window.addEventListener("mousemove", (e) => {
+  lastPointerTime = performance.now();
+  chX.style.top = e.clientY + "px";
+  chY.style.left = e.clientX + "px";
+});
+
+// Autonomous uncanny machine-scanner: gently steps across visible proof prints when mouse is idle
+function runAutoScan() {
+  if (lastPointerTime > 0 && performance.now() - lastPointerTime < 2200) return;
+  if (document.body.classList.contains("mode-ledger")) return;
+  const cells = sheetGrid.querySelectorAll(".cell");
+  if (!cells.length) return;
+  cells.forEach((c) => c.classList.remove("scanned"));
+  const vis = [];
+  for (let i = 0; i < cells.length; i++) {
+    const r = cells[i].getBoundingClientRect();
+    if (r.top >= 40 && r.bottom <= window.innerHeight + 60) vis.push({ el: cells[i], r, idx: i });
+  }
+  const pick = vis.length ? vis[cryptoRandomInt(vis.length)] : null;
+  if (pick) {
+    pick.el.classList.add("scanned");
+    chX.style.top = Math.round(pick.r.top + pick.r.height * 0.45) + "px";
+    chY.style.left = Math.round(pick.r.left + pick.r.width * 0.5) + "px";
+    const item = currentList[pick.idx];
+    if (item) {
+      scannerReadout.textContent = `AUTO_SCAN // #${item.code} · ${item.artist.toUpperCase()} — ${item.album.toUpperCase()}`;
+    }
+  }
+}
+setTimeout(runAutoScan, 450);
+setInterval(runAutoScan, 2200);
+
+// Controls: Shuffle, Sheet/Ledger toggle, Live filter, Modal close
+let masterShuffled = shuffleCatalogue();
+currentList = masterShuffled;
+render(currentList);
+
+document.getElementById("shuffleBtn").onclick = () => {
+  document.getElementById("filterIn").value = "";
+  masterShuffled = shuffleCatalogue();
+  currentList = masterShuffled;
+  render(currentList);
+};
+
+const viewSheetBtn = document.getElementById("viewSheetBtn");
+const viewLedgerBtn = document.getElementById("viewLedgerBtn");
+viewSheetBtn.onclick = () => {
+  document.body.classList.remove("mode-ledger");
+  hoverLoupe.style.display = "none";
+  viewSheetBtn.classList.add("active");
+  viewLedgerBtn.classList.remove("active");
+};
+viewLedgerBtn.onclick = () => {
+  document.body.classList.add("mode-ledger");
+  viewLedgerBtn.classList.add("active");
+  viewSheetBtn.classList.remove("active");
+};
+
+const filterIn = document.getElementById("filterIn");
+filterIn.addEventListener("input", () => {
+  const q = filterIn.value.trim().toLowerCase();
+  if (!q) {
+    currentList = masterShuffled;
+  } else {
+    currentList = masterShuffled.filter((it) =>
+      it.artist.toLowerCase().includes(q) ||
+      it.album.toLowerCase().includes(q) ||
+      it.code.includes(q) ||
+      (it.track && it.track.toLowerCase().includes(q))
+    );
+  }
+  render(currentList);
+});
+
+document.getElementById("slipClose").onclick = () => document.getElementById("slipBackdrop").classList.remove("open");
+document.getElementById("slipBackdrop").onclick = (e) => {
+  if (e.target.id === "slipBackdrop") e.currentTarget.classList.remove("open");
+};
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") document.getElementById("slipBackdrop").classList.remove("open");
+  if (e.key === "/" && document.activeElement !== filterIn) {
+    e.preventDefault();
+    filterIn.focus();
+  }
+});
+</script>
+</body>
+</html>

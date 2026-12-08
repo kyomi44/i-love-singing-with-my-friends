@@ -1,0 +1,1297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#f3f1ea" />
+<title>Cindy Lee — Diamond Jubilee · norae room #30243</title>
+<meta name="description" content="norae room #30243 · Cindy Lee — Diamond Jubilee · live 3-stem browser room" />
+<meta property="og:type" content="music.song" />
+<meta property="og:url" content="https://no-rae.com/room/diamond-jubilee" />
+<meta property="og:title" content="Cindy Lee — Diamond Jubilee // norae room #30243" />
+<meta property="og:description" content="Interactive 3-stem karaoke room (Instrumental · Backing Echo · Lead Vocal)" />
+<meta property="og:image" content="https://no-rae.com/rooms/diamond-jubilee/cover.webp" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%23f3f1ea'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' fill='%23111110' font-family='Georgia,serif' font-size='40'%3En%3C/text%3E%3C/svg%3E" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    min-height: 100%;
+    background: #f3f1ea;
+    color: #151513;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+    position: relative;
+    overflow-x: hidden;
+  }
+
+  /* Live stem-reactive spectral ink canvas behind archival drafting grid */
+  canvas#inkBg {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 0;
+    pointer-events: none;
+  }
+  .grid-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background-image:
+      linear-gradient(to right, rgba(20, 20, 18, 0.048) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(20, 20, 18, 0.048) 1px, transparent 1px);
+    background-size: 64px 64px;
+  }
+
+  /* Top bar */
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(243, 241, 234, 0.88);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid rgba(21, 21, 19, 0.18);
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 18px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .top-left { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .top-left a { color: inherit; text-decoration: none; }
+  .room-pill {
+    padding: 1px 6px;
+    border: 1px solid rgba(22, 118, 44, 0.55);
+    background: rgba(22, 118, 44, 0.07);
+    color: #16762c;
+  }
+  .top-right { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+
+  .ctrl {
+    background: none;
+    border: none;
+    color: #151513;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: uppercase;
+    text-decoration: none;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    padding: 3px 5px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.28);
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  }
+  .ctrl:hover, .ctrl.active { border-bottom-color: #151513; }
+
+  /* Main Room Workspace */
+  main.room-shell {
+    position: relative;
+    z-index: 10;
+    flex: 1;
+    display: grid;
+    grid-template-columns: 330px 1fr;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.18);
+  }
+
+  /* ---- LEFT COLUMN: SLEEVE + 3-BUS ANALOG-ALGORITHMIC STEM DESK ---- */
+  aside.stem-desk {
+    border-right: 1px solid rgba(21, 21, 19, 0.18);
+    background: rgba(243, 241, 234, 0.68);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .record-card {
+    display: grid;
+    grid-template-columns: 92px 1fr;
+    gap: 14px;
+    align-items: center;
+    padding-bottom: 16px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.16);
+  }
+  .sleeve-box {
+    width: 92px;
+    height: 92px;
+    border: 1px solid rgba(21, 21, 19, 0.24);
+    overflow: hidden;
+    background: #dcd9d0;
+  }
+  .sleeve-box img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    filter: contrast(0.97) saturate(0.88);
+  }
+  .rec-meta .code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: #16762c;
+    margin-bottom: 4px;
+  }
+  .rec-meta h1 {
+    font-size: 20px;
+    font-weight: 400;
+    line-height: 1.15;
+    color: #111110;
+  }
+  .rec-meta .artist {
+    font-size: 14.5px;
+    font-style: italic;
+    color: rgba(21, 21, 19, 0.70);
+    margin-top: 2px;
+  }
+
+  /* Quick Mix Presets */
+  .preset-block {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .sec-lbl {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.54);
+    display: flex;
+    justify-content: space-between;
+  }
+  .preset-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .preset-btn {
+    background: transparent;
+    border: 1px solid rgba(21, 21, 19, 0.22);
+    padding: 7px 8px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #151513;
+    cursor: pointer;
+    text-align: left;
+    touch-action: manipulation;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .preset-btn:hover { border-color: #151513; }
+  .preset-btn.active {
+    background: #151513;
+    color: #f3f1ea;
+    border-color: #151513;
+  }
+
+  /* Individual Stem Channels */
+  .channels {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ch-strip {
+    border: 1px solid rgba(21, 21, 19, 0.20);
+    background: rgba(243, 241, 234, 0.78);
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.15s ease, opacity 0.15s ease;
+  }
+  .ch-strip.muted {
+    opacity: 0.58;
+    border-style: dashed;
+  }
+  .ch-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+  }
+  .ch-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+  }
+  .ch-dot {
+    width: 7px;
+    height: 7px;
+    display: inline-block;
+  }
+  .ch-toggle {
+    background: none;
+    border: 1px solid #151513;
+    padding: 2px 7px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.07em;
+    cursor: pointer;
+    touch-action: manipulation;
+    color: #151513;
+  }
+  .ch-toggle.on {
+    background: #151513;
+    color: #f3f1ea;
+  }
+
+  /* Tactile Hairline Range Fader */
+  .fader-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  input[type="range"].fader {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    height: 18px;
+    background: transparent;
+    cursor: ew-resize;
+  }
+  input[type="range"].fader::-webkit-slider-runnable-track {
+    height: 1px;
+    background: rgba(21, 21, 19, 0.35);
+  }
+  input[type="range"].fader::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 9px;
+    height: 15px;
+    background: #151513;
+    border: 1px solid #f3f1ea;
+    margin-top: -7px;
+    border-radius: 0;
+  }
+  .pct-readout {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px;
+    width: 34px;
+    text-align: right;
+    color: rgba(21, 21, 19, 0.72);
+  }
+
+  /* Live VU Meter Bar */
+  .vu-track {
+    height: 4px;
+    width: 100%;
+    background: rgba(21, 21, 19, 0.08);
+    position: relative;
+    overflow: hidden;
+  }
+  .vu-fill {
+    height: 100%;
+    width: 0%;
+    transition: width 0.05s linear;
+  }
+
+  .desk-footnote {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid rgba(21, 21, 19, 0.14);
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    line-height: 1.6;
+    letter-spacing: 0.06em;
+    color: rgba(21, 21, 19, 0.56);
+    text-transform: uppercase;
+  }
+
+  /* ---- RIGHT STAGE: WORD-TRUE PROMPTER + CLICKABLE LYRIC TRANSCRIPT ---- */
+  section.lyric-stage {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 62vh;
+  }
+
+  .prompter-box {
+    padding: clamp(28px, 5vw, 56px) clamp(22px, 5vw, 64px) 32px;
+    min-height: 290px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.14);
+    position: relative;
+  }
+
+  .stage-telemetry {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.52);
+    margin-bottom: 18px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .countdown-badges {
+    display: inline-flex;
+    gap: 6px;
+  }
+  .cd-tick {
+    padding: 1px 5px;
+    border: 1px solid rgba(198, 78, 24, 0.45);
+    font-size: 9.5px;
+    color: #c64e18;
+    opacity: 0.25;
+  }
+  .cd-tick.lit {
+    opacity: 1;
+    background: #c64e18;
+    color: #f3f1ea;
+  }
+
+  .active-line {
+    font-size: clamp(30px, 4.5vw, 54px);
+    line-height: 1.22;
+    letter-spacing: -0.015em;
+    min-height: 1.3em;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.26em;
+    align-items: baseline;
+  }
+
+  .kword {
+    position: relative;
+    display: inline-block;
+    --p: 0%;
+    color: transparent;
+    background-image: linear-gradient(90deg, #0d0d0c var(--p), rgba(21, 21, 19, 0.24) var(--p));
+    -webkit-background-clip: text;
+    background-clip: text;
+    padding-bottom: 3px;
+  }
+  .kword.singing::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    height: 1.5px;
+    width: var(--p);
+    background: #c64e18;
+  }
+
+  .next-line {
+    margin-top: 16px;
+    font-size: clamp(19px, 2.4vw, 27px);
+    line-height: 1.3;
+    font-style: italic;
+    color: rgba(21, 21, 19, 0.36);
+    min-height: 1.35em;
+  }
+
+  .interlude-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .interlude-title {
+    font-size: clamp(22px, 3vw, 32px);
+    font-style: italic;
+    color: rgba(21, 21, 19, 0.62);
+  }
+  .cue-btn {
+    background: transparent;
+    border: 1px solid #16762c;
+    color: #16762c;
+    padding: 7px 12px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .cue-btn:hover {
+    background: #16762c;
+    color: #f3f1ea;
+  }
+
+  /* Scrollable Click-to-Cue Archival Transcript */
+  .transcript-wrap {
+    padding: 18px clamp(22px, 5vw, 64px) 28px;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+  .transcript-head {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 9.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: rgba(21, 21, 19, 0.48);
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .t-row {
+    display: grid;
+    grid-template-columns: 32px 64px 1fr;
+    gap: 12px;
+    align-items: baseline;
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(21, 21, 19, 0.07);
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+  .t-row:hover {
+    background: rgba(21, 21, 19, 0.045);
+  }
+  .t-row.current {
+    background: rgba(22, 118, 44, 0.08);
+    border-bottom-color: rgba(22, 118, 44, 0.35);
+  }
+  .t-idx, .t-time {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px;
+    color: rgba(21, 21, 19, 0.48);
+  }
+  .t-row.current .t-time { color: #16762c; font-weight: 600; }
+  .t-text {
+    font-size: 15.5px;
+    color: rgba(21, 21, 19, 0.82);
+  }
+  .t-row.current .t-text { color: #0e0e0d; font-weight: 500; }
+
+  /* ---- BOTTOM TRANSPORT & WAVEFORM SCRUBBER ---- */
+  footer.transport {
+    position: sticky;
+    bottom: 0;
+    z-index: 35;
+    background: rgba(243, 241, 234, 0.94);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-top: 1px solid #151513;
+    padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px));
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    gap: 16px;
+    align-items: center;
+  }
+
+  .transport-btns {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .play-btn {
+    background: #151513;
+    color: #f3f1ea;
+    border: 1px solid #151513;
+    padding: 8px 16px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    cursor: pointer;
+    touch-action: manipulation;
+    min-width: 108px;
+  }
+  .play-btn:disabled {
+    opacity: 0.5;
+    cursor: wait;
+  }
+
+  .scrubber-box {
+    position: relative;
+    height: 38px;
+    cursor: ew-resize;
+    display: flex;
+    align-items: center;
+    touch-action: none;
+  }
+  canvas#waveBar {
+    width: 100%;
+    height: 38px;
+    display: block;
+  }
+
+  .time-readout {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+    color: #151513;
+  }
+
+  @media (max-width: 860px) {
+    main.room-shell { grid-template-columns: 1fr; }
+    aside.stem-desk { border-right: none; border-bottom: 1px solid rgba(21, 21, 19, 0.18); order: 2; }
+    section.lyric-stage { order: 1; min-height: auto; }
+    .prompter-box { min-height: 220px; padding: 24px 18px; }
+    .transcript-wrap { max-height: 220px; padding: 14px 18px; }
+    footer.transport { grid-template-columns: auto 1fr; gap: 10px; }
+    .time-readout { grid-column: 1 / -1; text-align: right; font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="inkBg"></canvas>
+<div class="grid-overlay"></div>
+
+<header class="topbar">
+  <div class="top-left">
+    <a href="/">NO-RAE.COM // 노래방</a>
+    <span class="room-pill">ROOM #30243 · LIVE 3-STEM</span>
+    <span id="loadStatus" style="opacity:0.6">LOADING 3-TRACK TAPE // 0%</span>
+  </div>
+  <div class="top-right">
+    <a class="ctrl" href="/catalogue">[← CATALOGUE]</a>
+    <a class="ctrl" href="/thesis">[THESIS]</a>
+    <a class="ctrl" href="/">[CANVAS]</a>
+  </div>
+</header>
+
+<main class="room-shell">
+  <aside class="stem-desk">
+    <div class="record-card">
+      <div class="sleeve-box">
+        <img src="/rooms/diamond-jubilee/cover.webp" alt="Cindy Lee — Diamond Jubilee" />
+      </div>
+      <div class="rec-meta">
+        <div class="code">CAT #30243 // DEMO</div>
+        <h1>Diamond Jubilee</h1>
+        <div class="artist">Cindy Lee</div>
+      </div>
+    </div>
+
+    <div class="preset-block">
+      <div class="sec-lbl">
+        <span>ROOM MIX MODE</span>
+        <span>SAMPLE-LOCKED</span>
+      </div>
+      <div class="preset-grid">
+        <button class="preset-btn active" data-preset="karaoke">KARAOKE + ECHO</button>
+        <button class="preset-btn" data-preset="pure">PURE INST ONLY</button>
+        <button class="preset-btn" data-preset="guide">VOCAL GUIDE 30%</button>
+        <button class="preset-btn" data-preset="full">FULL RECORD</button>
+      </div>
+    </div>
+
+    <div class="channels">
+      <div class="sec-lbl">
+        <span>3-BUS STEM CONSOLE</span>
+        <span>LIVE GAIN</span>
+      </div>
+
+      <!-- CH 01: INSTRUMENTAL -->
+      <div class="ch-strip" id="strip-inst">
+        <div class="ch-head">
+          <span class="ch-title"><span class="ch-dot" style="background:#b84c18"></span>01 // INSTRUMENTAL</span>
+          <button class="ch-toggle on" id="tog-inst">ON</button>
+        </div>
+        <div class="fader-row">
+          <input class="fader" id="fad-inst" type="range" min="0" max="100" value="100" />
+          <span class="pct-readout" id="pct-inst">100%</span>
+        </div>
+        <div class="vu-track"><div class="vu-fill" id="vu-inst" style="background:#b84c18"></div></div>
+      </div>
+
+      <!-- CH 02: BACKING / TAPE ECHO -->
+      <div class="ch-strip" id="strip-back">
+        <div class="ch-head">
+          <span class="ch-title"><span class="ch-dot" style="background:#5c2d9c"></span>02 // BACKING · ECHO</span>
+          <button class="ch-toggle on" id="tog-back">ON</button>
+        </div>
+        <div class="fader-row">
+          <input class="fader" id="fad-back" type="range" min="0" max="100" value="85" />
+          <span class="pct-readout" id="pct-back">85%</span>
+        </div>
+        <div class="vu-track"><div class="vu-fill" id="vu-back" style="background:#5c2d9c"></div></div>
+      </div>
+
+      <!-- CH 03: LEAD VOCAL -->
+      <div class="ch-strip muted" id="strip-lead">
+        <div class="ch-head">
+          <span class="ch-title"><span class="ch-dot" style="background:#16762c"></span>03 // LEAD VOCAL</span>
+          <button class="ch-toggle" id="tog-lead">OFF</button>
+        </div>
+        <div class="fader-row">
+          <input class="fader" id="fad-lead" type="range" min="0" max="100" value="0" />
+          <span class="pct-readout" id="pct-lead">0%</span>
+        </div>
+        <div class="vu-track"><div class="vu-fill" id="vu-lead" style="background:#16762c"></div></div>
+      </div>
+    </div>
+
+    <div class="desk-footnote">
+      MEL-BAND ROFORMER STEMS + TWO-SCALE PHONETIC ALIGNMENT.<br/>
+      TOGGLE STEMS OR CLICK ANY LYRIC LINE TO CUE INSTANTLY.
+    </div>
+  </aside>
+
+  <section class="lyric-stage">
+    <div class="prompter-box">
+      <div class="stage-telemetry">
+        <span id="phraseStatus">STANDBY // 00:00.0</span>
+        <span class="countdown-badges" id="cdBox" style="display:none">
+          <span class="cd-tick" id="cd3">3</span>
+          <span class="cd-tick" id="cd2">2</span>
+          <span class="cd-tick" id="cd1">1</span>
+        </span>
+      </div>
+
+      <div id="vocalPrompter" style="display:none">
+        <div class="active-line" id="activeLineEl"></div>
+        <div class="next-line" id="nextLineEl"></div>
+      </div>
+
+      <div class="interlude-card" id="interludeCard">
+        <div class="interlude-title" id="interludeText">Instrumental Guitar Prelude (00:00 — 02:03)</div>
+        <button class="cue-btn" id="cueVocalBtn">[CUE VOCAL ENTRY 02:01 →]</button>
+      </div>
+    </div>
+
+    <div class="transcript-wrap" id="transcriptWrap">
+      <div class="transcript-head">
+        <span>CLICK ANY LINE TO CUE PLAYHEAD</span>
+        <span>20 ALIGNED PHRASES</span>
+      </div>
+      <div id="transcriptList"></div>
+    </div>
+  </section>
+</main>
+
+<footer class="transport">
+  <div class="transport-btns">
+    <button class="play-btn" id="playBtn">[ ▶ PLAY ]</button>
+    <button class="ctrl" id="quickVocalBtn" title="Jump right to first sung verse">[VOCALS 02:01]</button>
+  </div>
+  <div class="scrubber-box" id="scrubberBox">
+    <canvas id="waveBar"></canvas>
+  </div>
+  <div class="time-readout" id="timeReadout">00:00.0 / 05:22.3</div>
+</footer>
+
+<script>
+const ROOM = {"meta":{"artist":"Cindy Lee","title":"Diamond Jubilee","album":"Diamond Jubilee","duration":322.290771,"source":"/Users/aseo/Soulseek Downloads/complete/snbdn/Diamond Jubilee/1 01 Diamond Jubilee.flac","language":"eng"},"lines":[{"words":[{"text":"In","start":123.92,"end":124.16,"confidence":0.85},{"text":"the","start":124.16,"end":124.48,"confidence":0.85},{"text":"diamond's","start":124.48,"end":125.76,"confidence":0.85},{"text":"eye","start":125.76,"end":126.96,"confidence":0.85}],"anchor":124.01,"stanza":0,"display":{"row":0,"appear":122.72,"disappear":127.36,"countdown":[[120.92,3],[121.92,2],[122.92,1]]}},{"words":[{"text":"Shining","start":129.22,"end":130,"confidence":0.795},{"text":"down","start":130,"end":130.34,"confidence":0.683},{"text":"on","start":130.34,"end":130.58,"confidence":0.964},{"text":"me","start":130.58,"end":130.72,"confidence":0.621}],"anchor":129.26,"stanza":0,"display":{"row":0,"appear":128.02,"disappear":131.12,"countdown":[]}},{"words":[{"text":"A","start":134.92,"end":135.09,"confidence":0.3},{"text":"single","start":135.09,"end":136.05,"confidence":0.85},{"text":"memory","start":136.05,"end":137.34,"confidence":0.85}],"anchor":135,"stanza":0,"display":{"row":0,"appear":133.72,"disappear":137.74,"countdown":[]}},{"words":[{"text":"And","start":141.18,"end":141.64,"confidence":0.829},{"text":"it's","start":141.64,"end":141.96,"confidence":0.448},{"text":"of","start":141.96,"end":142.16,"confidence":0.573},{"text":"you","start":142.16,"end":142.28,"confidence":0.432}],"anchor":141.21,"stanza":0,"display":{"row":0,"appear":139.98,"disappear":142.68,"countdown":[]}},{"words":[{"text":"Of","start":145,"end":146.77,"confidence":0.85},{"text":"you","start":146.77,"end":147.68,"confidence":0.85}],"anchor":145.1,"stanza":0,"display":{"row":0,"appear":143.8,"disappear":148.08,"countdown":[]}},{"words":[{"text":"What","start":148.5,"end":148.7,"confidence":0.203},{"text":"could","start":148.7,"end":149.28,"confidence":0.475},{"text":"I","start":149.28,"end":149.62,"confidence":0.857},{"text":"find","start":149.62,"end":150.4,"confidence":0.737}],"anchor":148.5,"stanza":0,"display":{"row":1,"appear":147.3,"disappear":150.8,"countdown":[]}},{"words":[{"text":"In","start":153.94,"end":154.27,"confidence":0.65},{"text":"a","start":154.27,"end":154.59,"confidence":0.85},{"text":"fantasy","start":154.59,"end":156.68,"confidence":0.85}],"anchor":153.87,"stanza":0,"display":{"row":0,"appear":152.74,"disappear":157.08,"countdown":[]}},{"words":[{"text":"A","start":159.58,"end":159.69,"confidence":0.3},{"text":"burning","start":159.69,"end":160.97,"confidence":0.85},{"text":"memory","start":160.97,"end":162.28,"confidence":0.85}],"anchor":159.56,"stanza":0,"display":{"row":0,"appear":158.38,"disappear":162.68,"countdown":[]}},{"words":[{"text":"Of","start":165.52,"end":165.94,"confidence":0.85},{"text":"something","start":165.94,"end":166.82,"confidence":0.85},{"text":"true","start":166.82,"end":167.68,"confidence":0.85}],"anchor":165.79,"stanza":0,"display":{"row":0,"appear":164.32,"disappear":168.08,"countdown":[]}},{"words":[{"text":"Something","start":169.42,"end":170.26,"confidence":0.85},{"text":"true","start":171.14,"end":172.48,"confidence":0.85}],"anchor":169.63,"anchor_end":173.28,"stanza":0,"display":{"row":0,"appear":168.22,"disappear":172.88,"countdown":[]}},{"words":[{"text":"Only","start":185.42,"end":185.97,"confidence":0.85},{"text":"killing","start":185.97,"end":187.28,"confidence":0.85},{"text":"time","start":187.28,"end":188.48,"confidence":0.85}],"anchor":185.24,"stanza":1,"display":{"row":0,"appear":184.22,"disappear":188.88,"countdown":[[182.42,3],[183.42,2],[184.42,1]]}},{"words":[{"text":"What","start":190.74,"end":191.02,"confidence":0.679},{"text":"was","start":191.02,"end":191.4,"confidence":0.916},{"text":"meant","start":191.4,"end":191.8,"confidence":0.696},{"text":"to","start":191.8,"end":192,"confidence":0.932},{"text":"be","start":192,"end":192.16,"confidence":0.805}],"anchor":190.53,"stanza":1,"display":{"row":0,"appear":189.54,"disappear":192.56,"countdown":[]}},{"words":[{"text":"Furthest","start":197.52,"end":198.22,"confidence":0.85},{"text":"from","start":198.22,"end":198.62,"confidence":0.85},{"text":"my","start":198.62,"end":200.62,"confidence":0.85},{"text":"mind","start":200.62,"end":200.78,"confidence":0.85}],"anchor":197.67,"stanza":1,"display":{"row":0,"appear":196.32,"disappear":201.18,"countdown":[]}},{"words":[{"text":"What","start":203,"end":203.36,"confidence":0.482},{"text":"you","start":203.36,"end":203.62,"confidence":0.44},{"text":"want","start":203.62,"end":204.04,"confidence":0.767},{"text":"from","start":204.04,"end":204.32,"confidence":0.874},{"text":"me","start":204.32,"end":204.46,"confidence":0.826}],"anchor":202.86,"stanza":1,"display":{"row":0,"appear":201.8,"disappear":204.86,"countdown":[]}},{"words":[{"text":"Long","start":206.82,"end":207.16,"confidence":0.458},{"text":"for","start":207.16,"end":207.44,"confidence":0.582},{"text":"me","start":207.44,"end":207.6,"confidence":0.845}],"anchor":207,"stanza":1,"display":{"row":0,"appear":205.62,"disappear":208,"countdown":[]}},{"words":[{"text":"In","start":209.98,"end":210.18,"confidence":0.841},{"text":"the","start":210.18,"end":210.46,"confidence":0.53},{"text":"diamond's","start":210.46,"end":211.82,"confidence":0.59},{"text":"eye","start":211.82,"end":211.94,"confidence":0.043}],"anchor":210.01,"stanza":1,"display":{"row":0,"appear":208.78,"disappear":212.34,"countdown":[]}},{"words":[{"text":"Shining","start":215.12,"end":216.02,"confidence":0.85},{"text":"down","start":216.02,"end":216.76,"confidence":0.85},{"text":"on","start":216.76,"end":216.98,"confidence":0.416},{"text":"me","start":216.98,"end":217.1,"confidence":0.201}],"anchor":215.31,"stanza":1,"display":{"row":0,"appear":213.92,"disappear":217.5,"countdown":[]}},{"words":[{"text":"My","start":221,"end":221.37,"confidence":0.85},{"text":"only","start":221.37,"end":222.17,"confidence":0.85},{"text":"memory","start":222.17,"end":223.68,"confidence":0.85}],"anchor":221.14,"anchor_end":224.61,"stanza":1,"display":{"row":0,"appear":219.8,"disappear":224.08,"countdown":[]}},{"words":[{"text":"Always","start":227.76,"end":228.06,"confidence":0.111},{"text":"of","start":228.06,"end":228.24,"confidence":0.418},{"text":"you","start":228.24,"end":228.56,"confidence":0.646}],"anchor":227.32,"stanza":2,"display":{"row":0,"appear":226.56,"disappear":228.96,"countdown":[]}},{"words":[{"text":"Always","start":231,"end":232.32,"confidence":0.85},{"text":"of","start":232.32,"end":232.96,"confidence":0.85},{"text":"you","start":232.96,"end":234.38,"confidence":0.85}],"anchor":231.13,"anchor_end":235.73,"stanza":2,"display":{"row":0,"appear":229.8,"disappear":234.78,"countdown":[]}}],"instPeaks":[0,0,0.002,0.003,0.006,0.01,0.017,0.026,0.031,0.032,0.036,0.045,0.033,0.042,0.029,0.053,0.042,0.066,0.063,0.093,0.096,0.108,0.138,0.141,0.25,0.137,0.244,0.219,0.228,0.258,0.145,0.387,0.238,0.342,0.213,0.356,0.38,0.346,0.418,0.302,0.424,0.463,0.566,0.58,0.472,0.562,0.604,0.567,0.458,0.424,0.614,0.61,0.456,0.478,0.49,0.633,0.483,0.414,0.479,0.51,0.652,0.71,0.484,0.635,0.679,0.724,0.637,0.732,0.706,0.815,0.74,0.69,0.731,0.799,0.775,0.736,0.779,0.809,0.863,0.858,0.791,0.912,0.913,0.834,0.946,0.846,0.963,0.879,0.881,0.929,0.937,1,0.639,0.433,0.504,0.479,0.514,0.427,0.459,0.474,0.484,0.513,0.499,0.5,0.456,0.276,0.406,0.48,0.509,0.364,0.656,0.628,0.762,0.711,0.767,0.549,0.803,0.724,0.674,0.676,0.61,0.78,0.764,0.704,0.752,0.778,0.708,0.728,0.795,0.609,0.622,0.663,0.887,0.725,0.853,0.845,0.831,0.728,0.792,0.782,0.748,0.679,0.67,0.58,0.667,0.707,0.748,0.644,0.723,0.652,0.746,0.657,0.685,0.725,0.706,0.619,0.779,0.709,0.729,0.781,0.733,0.535,0.769,0.748,0.726,0.668,0.772,0.684,0.703,0.687,0.634,0.654,0.708,0.679,0.618,0.57,0.631,0.548,0.584,0.607,0.66,0.578,0.717,0.689,0.704,0.615,0.785,0.773,0.67,0.722,0.565,0.731,0.546,0.572,0.616,0.65,0.743,0.754,0.719,0.606,0.593,0.69,0.797,0.711,0.603,0.669,0.726,0.725,0.655,0.75,0.763,0.817,0.781,0.886,0.856,0.838,0.786,0.881,0.87,0.849,0.832,0.846,0.86,0.899,0.847,0.917,0.828,0.894,0.937,0.972,0.808,0.676,0.613,0.526,0.487,0.373,0.309,0.226,0.112,0.016],"voxPeaks":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.007,0.033,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0,0,0,0,0,0,0.314,0.396,0.252,0.002,0.775,0.625,0.062,0.001,0.202,0.571,0.604,0.005,0,0.463,0.44,0.016,0.292,0.697,0.287,0.368,0.148,0,0.852,0.725,0.455,0,0.14,0.66,0.504,0.012,0,0.346,0.448,0.054,0.414,0.532,0.156,0,0,0,0,0,0,0,0,0,0.593,0.498,0.239,0.224,0.683,1,0.021,0,0,0.561,0.384,0.096,0.001,0.926,0.99,0.076,0.785,0.842,0.429,0.517,0.15,0.001,0.72,0.65,0.122,0,0.608,0.973,0.559,0.001,0,0.501,0.504,0.001,0.496,0.627,0.229,0.007,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.014,0.056,0.425,0.315,0.03,0,0,0,0,0,0.01,0.019,0.019,0,0,0.005,0.003,0.001,0,0,0.298,0.295,0.06,0,0.41,0.395,0.032,0,0.081,0.055,0.02,0.001,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]};
+const DURATION = ROOM.meta.duration || 322.29;
+
+// ---- Build Clickable Lyric Transcript ----
+const transcriptList = document.getElementById("transcriptList");
+function fmtTime(sec) {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const r = (s % 60).toFixed(1).padStart(4, "0");
+  return `${String(m).padStart(2, "0")}:${r}`;
+}
+
+transcriptList.innerHTML = ROOM.lines.map((ln, idx) => {
+  const txt = ln.words.map((w) => w.text).join(" ");
+  const start = ln.words[0].start;
+  return `<div class="t-row" data-line="${idx}" data-seek="${Math.max(0, start - 1.0).toFixed(2)}">
+    <span class="t-idx">${String(idx + 1).padStart(2, "0")}</span>
+    <span class="t-time">${fmtTime(start)}</span>
+    <span class="t-text">${txt}</span>
+  </div>`;
+}).join("");
+
+// ---- iOS Hardware Silent-Switch Unlocker ----
+let silentAudioEl = null;
+function makeSilentWavUri() {
+  const sr = 8000, n = 800, bytes = 44 + n * 2;
+  const b = new Uint8Array(bytes);
+  const dv = new DataView(b.buffer);
+  const wStr = (o, s) => { for (let i = 0; i < s.length; i++) b[o + i] = s.charCodeAt(i); };
+  wStr(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); wStr(8, "WAVE");
+  wStr(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  wStr(36, "data"); dv.setUint32(40, n * 2, true);
+  let bin = "";
+  for (let i = 0; i < b.length; i++) bin += String.fromCharCode(b[i]);
+  return "data:audio/wav;base64," + btoa(bin);
+}
+
+function unlockMobileAudioSession() {
+  try {
+    if (navigator.audioSession && navigator.audioSession.type !== "playback") {
+      navigator.audioSession.type = "playback";
+    }
+  } catch (_) {}
+  if (!silentAudioEl) {
+    silentAudioEl = document.createElement("audio");
+    silentAudioEl.setAttribute("playsinline", "");
+    silentAudioEl.setAttribute("webkit-playsinline", "");
+    silentAudioEl.loop = true;
+    silentAudioEl.src = makeSilentWavUri();
+  }
+  silentAudioEl.play().catch(() => {});
+}
+
+// ---- Pre-Fetch & Decode All 3 Stems in Parallel Right on Load ----
+let audioCtx = null;
+let instBuf = null, backBuf = null, leadBuf = null;
+let instGain = null, backGain = null, leadGain = null;
+let instAn = null, backAn = null, leadAn = null;
+let activeNodes = [];
+let stemsReady = false;
+let isPlaying = false;
+let wantAutoPlay = false;
+let playStartCtxTime = 0;
+let playStartOffset = Math.max(0, Math.min(DURATION, parseFloat(new URLSearchParams(location.search).get("t") || "0") || 0));
+
+// Channel state: Default = KARAOKE + ECHO (Inst 100%, Backing 85%, Lead 0% muted)
+const chState = {
+  inst: { on: true, val: 1.00, saved: 1.00 },
+  back: { on: true, val: 0.85, saved: 0.85 },
+  lead: { on: false, val: 0.00, saved: 0.95 },
+};
+
+const loadStatus = document.getElementById("loadStatus");
+const playBtn = document.getElementById("playBtn");
+
+async function fetchWithProgress(url, onBytes) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    onBytes(ab.byteLength);
+    return ab;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let len = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    len += value.byteLength;
+    onBytes(value.byteLength);
+  }
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out.buffer;
+}
+
+(async () => {
+  try {
+    let loaded = 0;
+    const approxTotal = 15400000;
+    const addBytes = (n) => {
+      loaded += n;
+      const pct = Math.min(99, Math.round((loaded / approxTotal) * 100));
+      loadStatus.textContent = `LOADING 3-TRACK TAPE // ${pct}%`;
+    };
+    const [abInst, abBack, abLead] = await Promise.all([
+      fetchWithProgress("/rooms/diamond-jubilee/inst.m4a", addBytes),
+      fetchWithProgress("/rooms/diamond-jubilee/back.m4a", addBytes),
+      fetchWithProgress("/rooms/diamond-jubilee/lead.m4a", addBytes),
+    ]);
+    loadStatus.textContent = "DECODING STEMS…";
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      instGain = audioCtx.createGain();
+      backGain = audioCtx.createGain();
+      leadGain = audioCtx.createGain();
+
+      instAn = audioCtx.createAnalyser(); instAn.fftSize = 256;
+      backAn = audioCtx.createAnalyser(); backAn.fftSize = 256;
+      leadAn = audioCtx.createAnalyser(); leadAn.fftSize = 256;
+
+      instGain.connect(instAn); instAn.connect(audioCtx.destination);
+      backGain.connect(backAn); backAn.connect(audioCtx.destination);
+      leadGain.connect(leadAn); leadAn.connect(audioCtx.destination);
+
+      instGain.gain.value = chState.inst.on ? chState.inst.val : 0;
+      backGain.gain.value = chState.back.on ? chState.back.val : 0;
+      leadGain.gain.value = chState.lead.on ? chState.lead.val : 0;
+    }
+    [instBuf, backBuf, leadBuf] = await Promise.all([
+      audioCtx.decodeAudioData(abInst),
+      audioCtx.decodeAudioData(abBack),
+      audioCtx.decodeAudioData(abLead),
+    ]);
+    stemsReady = true;
+    loadStatus.textContent = "TAPE READY // 3 STEMS LOCKED";
+    if (wantAutoPlay) {
+      wantAutoPlay = false;
+      startPlaybackFrom(playStartOffset);
+    } else if (!isPlaying) {
+      playBtn.textContent = "[ ▶ PLAY ]";
+    }
+  } catch (err) {
+    loadStatus.textContent = "LOAD ERROR // REFRESH";
+    console.error(err);
+  }
+})();
+
+function ensureAudioGraph() {
+  unlockMobileAudioSession();
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    instGain = audioCtx.createGain();
+    backGain = audioCtx.createGain();
+    leadGain = audioCtx.createGain();
+
+    instAn = audioCtx.createAnalyser(); instAn.fftSize = 256;
+    backAn = audioCtx.createAnalyser(); backAn.fftSize = 256;
+    leadAn = audioCtx.createAnalyser(); leadAn.fftSize = 256;
+
+    instGain.connect(instAn); instAn.connect(audioCtx.destination);
+    backGain.connect(backAn); backAn.connect(audioCtx.destination);
+    leadGain.connect(leadAn); leadAn.connect(audioCtx.destination);
+
+    instGain.gain.value = chState.inst.on ? chState.inst.val : 0;
+    backGain.gain.value = chState.back.on ? chState.back.val : 0;
+    leadGain.gain.value = chState.lead.on ? chState.lead.val : 0;
+  }
+  if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
+    audioCtx.resume().catch(() => {});
+  }
+}
+
+function stopSources() {
+  for (const s of activeNodes) {
+    try { s.onended = null; s.stop(); s.disconnect(); } catch (_) {}
+  }
+  activeNodes = [];
+}
+
+function getPlayhead() {
+  if (!isPlaying || !audioCtx) return playStartOffset;
+  return Math.min(DURATION, playStartOffset + Math.max(0, audioCtx.currentTime - playStartCtxTime));
+}
+
+function startPlaybackFrom(offsetSec) {
+  if (!stemsReady) return;
+  ensureAudioGraph();
+  stopSources();
+
+  const clamped = Math.max(0, Math.min(DURATION - 0.05, offsetSec));
+  const sI = audioCtx.createBufferSource(); sI.buffer = instBuf; sI.connect(instGain);
+  const sB = audioCtx.createBufferSource(); sB.buffer = backBuf; sB.connect(backGain);
+  const sL = audioCtx.createBufferSource(); sL.buffer = leadBuf; sL.connect(leadGain);
+
+  const when = audioCtx.currentTime + 0.02;
+  sI.start(when, clamped);
+  sB.start(when, clamped);
+  sL.start(when, clamped);
+
+  activeNodes = [sI, sB, sL];
+  playStartCtxTime = when;
+  playStartOffset = clamped;
+  isPlaying = true;
+  playBtn.textContent = "[ ❚❚ PAUSE ]";
+
+  sI.onended = () => {
+    if (isPlaying && getPlayhead() >= DURATION - 0.15) {
+      pausePlayback();
+      playStartOffset = 0;
+    }
+  };
+}
+
+function pausePlayback() {
+  if (isPlaying) {
+    playStartOffset = getPlayhead();
+    stopSources();
+    isPlaying = false;
+    if (silentAudioEl) { try { silentAudioEl.pause(); } catch (_) {} }
+    playBtn.textContent = "[ ▶ PLAY ]";
+  }
+}
+
+function seekTo(sec) {
+  const target = Math.max(0, Math.min(DURATION, sec));
+  if (isPlaying) {
+    startPlaybackFrom(target);
+  } else {
+    playStartOffset = target;
+  }
+}
+
+playBtn.addEventListener("click", () => {
+  ensureAudioGraph();
+  if (!stemsReady) {
+    wantAutoPlay = !wantAutoPlay;
+    playBtn.textContent = wantAutoPlay ? "[ CUEING… ]" : "[ ▶ PLAY ]";
+    return;
+  }
+  if (isPlaying) pausePlayback();
+  else startPlaybackFrom(playStartOffset);
+});
+
+function cueVocals() {
+  ensureAudioGraph();
+  playStartOffset = 121.0;
+  if (!stemsReady) {
+    wantAutoPlay = true;
+    playBtn.textContent = "[ CUEING… ]";
+    return;
+  }
+  startPlaybackFrom(121.0);
+}
+document.getElementById("cueVocalBtn").addEventListener("click", cueVocals);
+document.getElementById("quickVocalBtn").addEventListener("click", cueVocals);
+
+transcriptList.addEventListener("click", (e) => {
+  const row = e.target.closest(".t-row");
+  if (!row) return;
+  ensureAudioGraph();
+  const sec = parseFloat(row.dataset.seek || "0");
+  playStartOffset = sec;
+  if (stemsReady) startPlaybackFrom(sec);
+  else {
+    wantAutoPlay = true;
+    playBtn.textContent = "[ CUEING… ]";
+  }
+});
+
+// ---- 3-Bus Stem Fader & Preset Controls ----
+function applyChannelGain(key) {
+  const st = chState[key];
+  const effective = st.on ? st.val : 0;
+  const strip = document.getElementById(`strip-${key}`);
+  const tog = document.getElementById(`tog-${key}`);
+  const fad = document.getElementById(`fad-${key}`);
+  const pct = document.getElementById(`pct-${key}`);
+
+  strip.classList.toggle("muted", !st.on || effective === 0);
+  tog.classList.toggle("on", st.on && effective > 0);
+  tog.textContent = (st.on && effective > 0) ? "ON" : "OFF";
+  fad.value = Math.round(effective * 100);
+  pct.textContent = `${Math.round(effective * 100)}%`;
+
+  if (audioCtx) {
+    const gNode = key === "inst" ? instGain : key === "back" ? backGain : leadGain;
+    gNode.gain.setTargetAtTime(effective, audioCtx.currentTime, 0.016);
+  }
+}
+
+function clearPresetHighlight() {
+  document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
+}
+
+["inst", "back", "lead"].forEach((key) => {
+  document.getElementById(`tog-${key}`).addEventListener("click", () => {
+    clearPresetHighlight();
+    const st = chState[key];
+    if (st.on && st.val > 0) {
+      st.saved = st.val;
+      st.on = false;
+    } else {
+      st.on = true;
+      if (st.val === 0) st.val = st.saved || 0.90;
+    }
+    applyChannelGain(key);
+  });
+
+  document.getElementById(`fad-${key}`).addEventListener("input", (e) => {
+    clearPresetHighlight();
+    const v = Number(e.target.value) / 100;
+    chState[key].val = v;
+    chState[key].on = v > 0;
+    if (v > 0) chState[key].saved = v;
+    applyChannelGain(key);
+  });
+});
+
+document.querySelectorAll(".preset-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    clearPresetHighlight();
+    btn.classList.add("active");
+    const p = btn.dataset.preset;
+    if (p === "karaoke") {
+      chState.inst = { on: true, val: 1.00, saved: 1.00 };
+      chState.back = { on: true, val: 0.85, saved: 0.85 };
+      chState.lead = { on: false, val: 0.00, saved: 0.95 };
+    } else if (p === "pure") {
+      chState.inst = { on: true, val: 1.00, saved: 1.00 };
+      chState.back = { on: false, val: 0.00, saved: 0.85 };
+      chState.lead = { on: false, val: 0.00, saved: 0.95 };
+    } else if (p === "guide") {
+      chState.inst = { on: true, val: 1.00, saved: 1.00 };
+      chState.back = { on: true, val: 0.85, saved: 0.85 };
+      chState.lead = { on: true, val: 0.30, saved: 0.95 };
+    } else if (p === "full") {
+      chState.inst = { on: true, val: 1.00, saved: 1.00 };
+      chState.back = { on: true, val: 0.90, saved: 0.90 };
+      chState.lead = { on: true, val: 1.00, saved: 1.00 };
+    }
+    ["inst", "back", "lead"].forEach(applyChannelGain);
+  });
+});
+
+// ---- Tactile Waveform Scrubber ----
+const waveCanvas = document.getElementById("waveBar");
+const wctx = waveCanvas.getContext("2d");
+const scrubberBox = document.getElementById("scrubberBox");
+let scrubbing = false;
+
+function scrubFromEvent(e) {
+  const r = scrubberBox.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+  seekTo(frac * DURATION);
+}
+scrubberBox.addEventListener("pointerdown", (e) => {
+  scrubbing = true;
+  scrubberBox.setPointerCapture(e.pointerId);
+  scrubFromEvent(e);
+});
+scrubberBox.addEventListener("pointermove", (e) => { if (scrubbing) scrubFromEvent(e); });
+scrubberBox.addEventListener("pointerup", () => { scrubbing = false; });
+
+function drawWaveform(playhead) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = scrubberBox.clientWidth;
+  const h = 38;
+  if (waveCanvas.width !== Math.floor(w * dpr)) {
+    waveCanvas.width = Math.floor(w * dpr);
+    waveCanvas.height = Math.floor(h * dpr);
+  }
+  wctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  wctx.clearRect(0, 0, w, h);
+
+  const bins = ROOM.instPeaks.length;
+  const barW = w / bins;
+  const prog = playhead / DURATION;
+
+  for (let i = 0; i < bins; i++) {
+    const x = i * barW;
+    const pInst = ROOM.instPeaks[i];
+    const pVox = ROOM.voxPeaks[i];
+    const played = (i / bins) <= prog;
+
+    // Instrumental bar
+    const ih = Math.max(2, pInst * (h * 0.78));
+    wctx.fillStyle = played ? "rgba(21, 21, 19, 0.72)" : "rgba(21, 21, 19, 0.20)";
+    wctx.fillRect(x, (h - ih) * 0.5, Math.max(1, barW - 1), ih);
+
+    // Emerald vocal-island overlay so listener immediately sees where vocals live!
+    if (pVox > 0.08) {
+      const vh = Math.max(2, pVox * (h * 0.62));
+      wctx.fillStyle = played ? "#16762c" : "rgba(22, 118, 44, 0.45)";
+      wctx.fillRect(x, (h - vh) * 0.5, Math.max(1, barW - 1), vh);
+    }
+  }
+
+  // Crisp playhead needle
+  const px = Math.round(prog * w) + 0.5;
+  wctx.strokeStyle = "#c64e18";
+  wctx.lineWidth = 1.5;
+  wctx.beginPath();
+  wctx.moveTo(px, 0);
+  wctx.lineTo(px, h);
+  wctx.stroke();
+}
+
+// ---- Subtle Stem-Reactive Spectral Ink Wash on Paper ----
+const inkCanvas = document.getElementById("inkBg");
+const ictx = inkCanvas.getContext("2d");
+
+function drawPaperInk(t, eInst, eBack, eLead) {
+  const w = (inkCanvas.width = Math.max(1, Math.floor(window.innerWidth * 0.25)));
+  const h = (inkCanvas.height = Math.max(1, Math.floor(window.innerHeight * 0.25)));
+  ictx.fillStyle = "rgba(243, 241, 234, 0.16)";
+  ictx.fillRect(0, 0, w, h);
+
+  const cx = w * 0.58, cy = h * 0.46;
+  if (eInst > 0.02) {
+    const r = Math.min(w, h) * (0.18 + eInst * 0.42);
+    const g = ictx.createRadialGradient(
+      cx + Math.sin(t * 0.5) * w * 0.12, cy + Math.cos(t * 0.4) * h * 0.10, 0,
+      cx, cy, r
+    );
+    g.addColorStop(0, `rgba(198, 92, 32, ${(eInst * 0.14).toFixed(3)})`);
+    g.addColorStop(1, "rgba(243, 241, 234, 0)");
+    ictx.fillStyle = g;
+    ictx.fillRect(0, 0, w, h);
+  }
+  if (eBack > 0.02) {
+    const r = Math.min(w, h) * (0.20 + eBack * 0.48);
+    const g = ictx.createRadialGradient(
+      cx - Math.cos(t * 0.6) * w * 0.15, cy - Math.sin(t * 0.5) * h * 0.12, 0,
+      cx, cy, r
+    );
+    g.addColorStop(0, `rgba(96, 46, 164, ${(eBack * 0.18).toFixed(3)})`);
+    g.addColorStop(1, "rgba(243, 241, 234, 0)");
+    ictx.fillStyle = g;
+    ictx.fillRect(0, 0, w, h);
+  }
+  if (eLead > 0.02) {
+    const r = Math.min(w, h) * (0.14 + eLead * 0.38);
+    const g = ictx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    g.addColorStop(0, `rgba(22, 124, 48, ${(eLead * 0.20).toFixed(3)})`);
+    g.addColorStop(1, "rgba(243, 241, 234, 0)");
+    ictx.fillStyle = g;
+    ictx.fillRect(0, 0, w, h);
+  }
+}
+
+// ---- Real-Time Prompter & VU Loop ----
+const activeLineEl = document.getElementById("activeLineEl");
+const nextLineEl = document.getElementById("nextLineEl");
+const vocalPrompter = document.getElementById("vocalPrompter");
+const interludeCard = document.getElementById("interludeCard");
+const interludeText = document.getElementById("interludeText");
+const cueVocalBtn = document.getElementById("cueVocalBtn");
+const phraseStatus = document.getElementById("phraseStatus");
+const timeReadout = document.getElementById("timeReadout");
+const cdBox = document.getElementById("cdBox");
+const cd3 = document.getElementById("cd3"), cd2 = document.getElementById("cd2"), cd1 = document.getElementById("cd1");
+
+let renderedLineIdx = -2;
+const vuBuf = new Uint8Array(256);
+
+function measureRms(an) {
+  if (!an || !isPlaying) return 0;
+  an.getByteTimeDomainData(vuBuf);
+  let sq = 0;
+  for (let i = 0; i < vuBuf.length; i++) {
+    const v = (vuBuf[i] - 128) / 128;
+    sq += v * v;
+  }
+  return Math.min(1, Math.sqrt(sq / vuBuf.length) * 3.2);
+}
+
+function updatePrompter(t) {
+  // Find active line (or upcoming line within 4.0s lead-in)
+  let activeIdx = -1;
+  for (let i = 0; i < ROOM.lines.length; i++) {
+    const ln = ROOM.lines[i];
+    const appear = (ln.display && ln.display.appear != null) ? ln.display.appear - 1.2 : ln.words[0].start - 2.4;
+    const disappear = (ln.display && ln.display.disappear != null) ? ln.display.disappear + 0.6 : ln.words[ln.words.length - 1].end + 1.0;
+    if (t >= appear && t <= disappear) {
+      activeIdx = i;
+      break;
+    }
+  }
+
+  // Countdown ticks (3, 2, 1 before stanza entries at ~123.9s and ~185.4s)
+  let cdActive = 0;
+  for (const ln of ROOM.lines) {
+    const firstStart = ln.words[0].start;
+    const dt = firstStart - t;
+    if (ln.display && ln.display.countdown && ln.display.countdown.length && dt > 0 && dt <= 3.3) {
+      cdActive = Math.ceil(dt);
+      if (activeIdx === -1) activeIdx = ROOM.lines.indexOf(ln);
+      break;
+    }
+  }
+  if (cdActive > 0) {
+    cdBox.style.display = "inline-flex";
+    cd3.classList.toggle("lit", cdActive >= 3);
+    cd2.classList.toggle("lit", cdActive === 2);
+    cd1.classList.toggle("lit", cdActive === 1);
+  } else {
+    cdBox.style.display = "none";
+  }
+
+  // Highlight row in transcript
+  document.querySelectorAll(".t-row.current").forEach((r) => r.classList.remove("current"));
+  if (activeIdx >= 0) {
+    const row = transcriptList.querySelector(`.t-row[data-line="${activeIdx}"]`);
+    if (row) row.classList.add("current");
+  }
+
+  if (activeIdx === -1) {
+    vocalPrompter.style.display = "none";
+    interludeCard.style.display = "flex";
+    renderedLineIdx = -1;
+    if (t < 120.5) {
+      interludeText.textContent = "Instrumental Guitar Prelude (00:00 — 02:03)";
+      cueVocalBtn.style.display = "inline-block";
+      cueVocalBtn.textContent = "[CUE VOCAL ENTRY 02:01 →]";
+      cueVocalBtn.onclick = cueVocals;
+      phraseStatus.textContent = `PRELUDE // VOCALS IN ${Math.max(0, 123.9 - t).toFixed(1)}S`;
+    } else if (t > 173.2 && t < 182.4) {
+      interludeText.textContent = "Instrumental Bridge";
+      cueVocalBtn.style.display = "none";
+      phraseStatus.textContent = `BRIDGE // VERSE II IN ${Math.max(0, 185.4 - t).toFixed(1)}S`;
+    } else {
+      interludeText.textContent = "Instrumental Outro (03:56 — 05:22)";
+      cueVocalBtn.style.display = "inline-block";
+      cueVocalBtn.textContent = "[REPLAY VERSE I 02:01 ↺]";
+      cueVocalBtn.onclick = cueVocals;
+      phraseStatus.textContent = "OUTRO // INSTRUMENTAL CODA";
+    }
+    return;
+  }
+
+  interludeCard.style.display = "none";
+  vocalPrompter.style.display = "block";
+  const ln = ROOM.lines[activeIdx];
+  const nextLn = ROOM.lines[activeIdx + 1];
+  phraseStatus.textContent = `PHRASE ${String(activeIdx + 1).padStart(2, "0")}/20 // STANZA 0${(ln.stanza || 0) + 1}`;
+
+  if (renderedLineIdx !== activeIdx) {
+    renderedLineIdx = activeIdx;
+    activeLineEl.innerHTML = ln.words.map((w, wi) =>
+      `<span class="kword" data-wi="${wi}">${w.text}</span>`
+    ).join("");
+    nextLineEl.textContent = nextLn ? nextLn.words.map((w) => w.text).join(" ") : "";
+  }
+
+  const wordEls = activeLineEl.querySelectorAll(".kword");
+  ln.words.forEach((w, wi) => {
+    const el = wordEls[wi];
+    if (!el) return;
+    const dur = Math.max(0.05, w.end - w.start);
+    let pct = 0;
+    let singing = false;
+    if (t >= w.end) pct = 100;
+    else if (t > w.start) {
+      pct = ((t - w.start) / dur) * 100;
+      singing = true;
+    }
+    el.style.setProperty("--p", `${pct.toFixed(1)}%`);
+    el.classList.toggle("singing", singing);
+  });
+}
+
+function tick() {
+  const ph = getPlayhead();
+  timeReadout.textContent = `${fmtTime(ph)} / ${fmtTime(DURATION)}`;
+  drawWaveform(ph);
+  updatePrompter(ph);
+
+  const eI = measureRms(instAn);
+  const eB = measureRms(backAn);
+  const eL = measureRms(leadAn);
+  document.getElementById("vu-inst").style.width = `${Math.round(eI * 100)}%`;
+  document.getElementById("vu-back").style.width = `${Math.round(eB * 100)}%`;
+  document.getElementById("vu-lead").style.width = `${Math.round(eL * 100)}%`;
+
+  drawPaperInk(performance.now() / 1000, eI, eB, eL);
+  requestAnimationFrame(tick);
+}
+tick();
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && e.target.tagName !== "INPUT") {
+    e.preventDefault();
+    if (stemsReady) { if (isPlaying) pausePlayback(); else startPlaybackFrom(playStartOffset); }
+  }
+});
+</script>
+</body>
+</html>
