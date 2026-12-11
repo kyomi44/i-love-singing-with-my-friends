@@ -231,6 +231,31 @@ def test_fit_to_voicing_stops_when_f0_drops_even_with_reverb_tail():
     assert lines[0].words[0].end == pytest.approx(0.50, abs=fs)
 
 
+def test_fit_to_voicing_holds_across_nasal_and_vibrato_f0_dips_without_reverb_bleed():
+    fs = 0.02
+    # Simulates "I don't know if iiiiiiii'm" (0.88..2.36s):
+    # - 0.00..2.36s (118 frames): loud sustained vocal (-18..-26 dB), with a 120ms SwiftF0 dropout
+    #   at 1.16..1.28s on the nasal [m] transition + creaky baritone fry.
+    # - 2.36..3.20s (42 frames): decaying room reverb (-38..-55 dB) that must NOT be included!
+    active = [True] * 140 + [False] * 20
+    f0 = [True] * 58 + [False] * 6 + [True] * 35 + [False] * 61
+    levels = [-19.0] * 100 + [-24.0] * 18 + [-42.0] * 22 + [-65.0] * 20
+    lines = [
+        Line(
+            words=[
+                W("I", 0.10, 0.30, 0.8),
+                W("don't", 0.30, 0.56, 0.8),
+                W("know", 0.56, 0.66, 0.8),
+                W("if", 0.66, 0.88, 0.8),
+                W("I'm", 0.88, 1.16, 0.8),
+            ]
+        )
+    ]
+    fit_to_voicing(lines, active, f0, fs, has_f0=True, levels_db=levels)
+    # "I'm" drags smoothly all the way to the true 2.36s note release, stopping before the -42dB reverb tail!
+    assert lines[0].words[-1].end == pytest.approx(2.36, abs=0.04)
+
+
 def test_snap_to_onsets_pulls_late_word_start_to_vocal_attack():
     fs = 0.02
     # Sharp energy onset at frame 50 (1.00s); aligner placed word start 40ms late at 1.04s

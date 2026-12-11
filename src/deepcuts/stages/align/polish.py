@@ -26,14 +26,21 @@ def fit_to_voicing(
     frame_s: float,
     *,
     has_f0: bool = False,
-    max_hold: float = 4.5,
+    levels_db: list[float] | None = None,
+    max_hold: float = 5.95,
 ) -> None:
-    """In place: trim words to active singing and hold through continuous F0 voicing only."""
+    """In place: trim words to active singing and hold through sustained sung vowels.
+
+    Bridges short (<=220ms) pitch-tracker dropouts caused by nasal codas (`I'm`, `on`, `lying`),
+    consonants, or raw vibrato/vocal fry while stopping cleanly at the true note release (before
+    room reverb decays below the line's vocal reference level).
+    """
     words = [w for line in lines for w in line.words if w.start is not None and w.end is not None]
     n = len(active)
     if not words or n == 0:
         return
     voicing = f0_voiced if (has_f0 and f0_voiced is not None and len(f0_voiced) == n) else active
+    has_levels = levels_db is not None and len(levels_db) == n
 
     # 1. Trim padding outside active singing.
     for w in words:
@@ -44,22 +51,79 @@ def fit_to_voicing(
             w.start = max(w.start, idx[0] * frame_s)  # type: ignore[type-var]
             w.end = min(w.end, (idx[-1] + 1) * frame_s)  # type: ignore[type-var]
 
-    # 2. Hold through continuously voiced notes:
-    #    - Phrase-final words (last word in a line, or before a >= 0.35s pause) may hold up to
-    #      `max_hold` through sustained F0.
-    #    - Inner words in a flowing phrase only extend by a brief tail (<= 0.12s) so they never
-    #      greedily steal the next word's note.
-    last_in_line = {id(line.words[-1]) for line in lines if line.words}
+    # Precompute each line's 85th-percentile sung dB reference and phrase-ending words.
+    phrase_end_ids: set[int] = set()
+    word_ref_db: dict[int, float] = {}
+    for line in lines:
+        timed = [w for w in line.words if w.start is not None and w.end is not None]
+        if not timed:
+            continue
+        phrase_end_ids.add(id(timed[-1]))
+        for k in range(len(timed) - 1):
+            if timed[k + 1].text.lstrip().startswith("("):
+                phrase_end_ids.add(id(timed[k]))
+        if has_levels:
+            f0 = max(0, int(timed[0].start / frame_s))  # type: ignore[operator]
+            f1 = min(n, max(f0 + 1, int(round(timed[-1].end / frame_s))))  # type: ignore[operator]
+            span_dbs = sorted(levels_db[f0:f1])  # type: ignore[index]
+            ref = span_dbs[int(0.85 * (len(span_dbs) - 1))] if span_dbs else -25.0
+            for w in timed:
+                word_ref_db[id(w)] = ref
+
+    # 2. Hold through sustained sung notes:
+    #    - Phrase-final words (last word in a line, before inline `(echo)`, or before >=0.35s pause)
+    #      hold up to `max_hold` through sustained singing, bridging brief <=220ms F0/vibrato dips.
+    #    - Inner words in a flowing phrase only extend by a brief tail (<=0.12s) so they never
+    #      steal the next word's attack.
+    max_dip_frames = max(1, int(round(0.22 / frame_s)))
     for i, w in enumerate(words):
         next_start = words[i + 1].start if i + 1 < len(words) else n * frame_s
         gap_after = next_start - w.end  # type: ignore[operator]
-        is_phrase_end = (i == len(words) - 1) or (id(w) in last_in_line) or (gap_after >= 0.35)
-        hold_limit = (w.start + max_hold) if is_phrase_end else (w.end + 0.12)  # type: ignore[operator]
-        cap = min(next_start, hold_limit)  # type: ignore[type-var]
-        f = int(round(w.end / frame_s))  # type: ignore[operator]
-        while f < n and voicing[f] and (f + 1) * frame_s <= cap:
-            f += 1
-        w.end = max(w.end, min(f * frame_s, cap))  # type: ignore[type-var]
+        is_phrase_end = (i == len(words) - 1) or (id(w) in phrase_end_ids) or (gap_after >= 0.35)
+        if not is_phrase_end:
+            cap = min(next_start, w.end + 0.12)  # type: ignore[operator,type-var]
+            f = int(round(w.end / frame_s))  # type: ignore[operator]
+            while f < n and voicing[f] and (f + 1) * frame_s <= cap:
+                f += 1
+            w.end = max(w.end, min(f * frame_s, cap))  # type: ignore[type-var]
+            continue
+
+        cap = min(max(w.end, next_start - 0.04), w.start + max_hold)  # type: ignore[operator,type-var]
+        if cap <= w.end:  # type: ignore[operator]
+            continue
+        ref_db = word_ref_db.get(id(w), -25.0)
+        voiced_floor = max(-38.0, ref_db - 16.0)
+        strong_floor = max(-34.0, ref_db - 11.5)
+        belt_floor = max(-27.5, ref_db - 9.5)
+
+        f_start = max(0, int(w.start / frame_s))  # type: ignore[operator]
+        f_end_init = int(round(w.end / frame_s))  # type: ignore[operator]
+        f_lim = min(n, int(round(cap / frame_s)))
+        last_sung_f = f_end_init
+        dip = 0
+        for f in range(f_start, f_lim):
+            if has_levels:
+                db = levels_db[f]  # type: ignore[index]
+                # Continues a verified word through raspy/overdriven belts (`db >= belt_floor`) even
+                # when speech-trained VAD and clean-pitch F0 drop out on steady vocal distortion.
+                sung = (
+                    active[f] and db >= voiced_floor and (voicing[f] or db >= strong_floor)
+                ) or (db >= belt_floor)
+            else:
+                sung = bool(voicing[f])
+            if sung:
+                if f + 1 > last_sung_f:
+                    last_sung_f = f + 1
+                dip = 0
+            elif f >= f_end_init:
+                in_soft_hold = active[f] or (has_levels and levels_db[f] >= voiced_floor)  # type: ignore[index]
+                if in_soft_hold:
+                    dip += 1
+                    if dip > max_dip_frames:
+                        break
+                else:
+                    break
+        w.end = max(w.end, min(last_sung_f * frame_s, cap))  # type: ignore[type-var]
 
 
 def close_legato_gaps(

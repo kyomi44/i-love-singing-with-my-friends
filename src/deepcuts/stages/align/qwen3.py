@@ -312,18 +312,17 @@ class Qwen3Aligner:
         # held aside during the main vocal pass so they never crush the next lead line's entrance,
         # then placed cleanly into the remaining inter-line window.
         paren_tails: list[tuple[int, list[Word]]] = []
-        main_words_by_line: dict[int, list[Word]] = {}
         for li, ln in enumerate(out):
             mw, pw = split_inline_parenthetical(ln.words)
-            main_words_by_line[li] = mw
             if pw:
+                ln.words = mw
                 paren_tails.append((li, pw))
 
         lang_name = qwen3_language(language)
         with tempfile.TemporaryDirectory() as td:
             tmp_dir = Path(td)
             for ci, chunk in enumerate(chunks):
-                chunk_words = [w for li in chunk.line_indices for w in main_words_by_line[li]]
+                chunk_words = [w for li in chunk.line_indices for w in out[li].words]
                 alignable = [w for w in chunk_words if is_alignable(w.text)]
                 if not alignable or chunk.end - chunk.start < 0.1:
                     continue
@@ -349,37 +348,6 @@ class Qwen3Aligner:
                         chunk.end,
                         exc,
                     )
-
-        # Place trailing inline parenthetical backing words in the window between the main phrase
-        # end and the next line's start (stealing at most 30% of the main phrase's last word if
-        # singing is back-to-back) so they never crush the next lead line.
-        for li, pwords in paren_tails:
-            mw = [w for w in main_words_by_line[li] if w.timed]
-            if not mw:
-                continue
-            nxt_starts = [
-                w.start for nxt_ln in out[li + 1 :] for w in nxt_ln.words if w.start is not None
-            ]
-            raw_hi = (
-                nxt_starts[0] if nxt_starts else min(feats.duration, float(mw[-1].end) + 2.5)  # type: ignore[arg-type]
-            )
-            lo = float(mw[-1].end)  # type: ignore[arg-type]
-            max_paren_span = max(1.0, 0.48 * len(pwords))
-            hi = min(raw_hi, lo + max_paren_span)
-            min_need = max(0.32, 0.10 * len(pwords))
-            if hi - lo < min_need:
-                last_w = mw[-1]
-                last_dur = float(last_w.end) - float(last_w.start)  # type: ignore[arg-type]
-                borrow = min(max(0.0, last_dur - 0.18), min_need - max(0.0, hi - lo))
-                if borrow > 0:
-                    last_w.end = round(float(last_w.end) - borrow, 3)  # type: ignore[arg-type]
-                    lo = float(last_w.end)
-            hi = max(hi, lo + min_need)
-            step_p = (hi - lo) / max(1, len(pwords))
-            for k, pw in enumerate(pwords):
-                pw.start = round(lo + k * step_p, 3)
-                pw.end = round(lo + (k + 1) * step_p, 3)
-                pw.confidence = 0.35
 
         # Free VRAM before loading 20ms CTC refinement (crucial on 8GB cards like RTX 2080).
         if self.device.startswith("cuda"):
@@ -409,8 +377,51 @@ class Qwen3Aligner:
         if repaired:
             log.info("singability repair fixed %d collapsed/frozen span(s)", repaired)
 
-        # Stage 4: F0 voicing fit, onset snapping, and calibrated confidence.
-        fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
+        # Recover missed opening melisma entrances on verified anchored lines (e.g. a 6s held
+        # "Ohhhhh, hm" split by a micro-breath where Qwen3 latched onto the post-breath tail).
+        if per_line_chunks and offset is not None:
+            self._recover_anchored_melisma_starts(
+                out, offset, feats.active, feats.levels_db, feats.frame_s
+            )
+
+        # Stage 4: Sustained sung-vowel hold, trailing inline parentheticals, onset snap, legato.
+        fit_to_voicing(
+            out,
+            feats.active,
+            feats.f0_voiced,
+            feats.frame_s,
+            has_f0=feats.has_f0,
+            levels_db=feats.levels_db,
+        )
+        for li, pwords in paren_tails:
+            mw = [w for w in out[li].words if w.timed]
+            if not mw:
+                out[li].words.extend(pwords)
+                continue
+            nxt_starts = [
+                w.start for nxt_ln in out[li + 1 :] for w in nxt_ln.words if w.start is not None
+            ]
+            raw_hi = (
+                nxt_starts[0] if nxt_starts else min(feats.duration, float(mw[-1].end) + 2.5)  # type: ignore[arg-type]
+            )
+            lo = float(mw[-1].end)  # type: ignore[arg-type]
+            max_paren_span = max(1.0, 0.48 * len(pwords))
+            hi = min(raw_hi, lo + max_paren_span)
+            min_need = max(0.32, 0.10 * len(pwords))
+            if hi - lo < min_need:
+                last_w = mw[-1]
+                last_dur = float(last_w.end) - float(last_w.start)  # type: ignore[arg-type]
+                borrow = min(max(0.0, last_dur - 0.18), min_need - max(0.0, hi - lo))
+                if borrow > 0:
+                    last_w.end = round(float(last_w.end) - borrow, 3)  # type: ignore[arg-type]
+                    lo = float(last_w.end)
+            hi = max(hi, lo + min_need)
+            step_p = (hi - lo) / max(1, len(pwords))
+            for k, pw in enumerate(pwords):
+                pw.start = round(lo + k * step_p, 3)
+                pw.end = round(lo + (k + 1) * step_p, 3)
+                pw.confidence = 0.35
+            out[li].words.extend(pwords)
         snap_to_onsets(
             out,
             feats.onset_strength,
@@ -464,6 +475,7 @@ class Qwen3Aligner:
                 we = min(we, line_bounds[i][1])
             if we - ws < 0.20:
                 continue
+            orig_last_end = line.end
             trial = [w.model_copy(deep=True) for w in line.words]
             for tw in trial:
                 tw.start = tw.end = tw.confidence = None
@@ -474,7 +486,58 @@ class Qwen3Aligner:
                     default=0.0,
                 )
                 if max_gap <= 0.9:
+                    # Speech-trained CTC emits spiky 1-frame tokens and <blank> on held sung
+                    # vowels; never let CTC chop Qwen3's phrase-final vowel sustain when active.
+                    if timed_t and orig_last_end is not None and timed_t[-1].end < orig_last_end:  # type: ignore[operator]
+                        fa = max(0, int(float(timed_t[-1].end) / frame_s))  # type: ignore[arg-type]
+                        fb = min(n_act, max(fa + 1, int(round(orig_last_end / frame_s))))
+                        if sum(1 for f in range(fa, fb) if active[f]) / max(1, fb - fa) >= 0.65:
+                            timed_t[-1].end = orig_last_end
                     line.words = trial
+
+    @staticmethod
+    def _recover_anchored_melisma_starts(
+        lines: list[Line],
+        offset: float,
+        active: list[bool],
+        levels_db: list[float],
+        frame_s: float,
+    ) -> None:
+        """Pull back a late line-initial word when >=1s of active/belted singing sits right at its
+        verified LRC anchor (e.g. a 6s held "Ohhhhh, hm" split by a brief breath before "hm").
+        """
+        n = len(active)
+        if n == 0 or frame_s <= 0:
+            return
+        has_db = len(levels_db) == n
+        for i, line in enumerate(lines):
+            if line.anchor is None:
+                continue
+            timed = [w for w in line.words if w.timed]
+            if not timed:
+                continue
+            w0 = timed[0]
+            prev_end = lines[i - 1].end if (i > 0 and lines[i - 1].end is not None) else 0.0
+            exp_s = max(prev_end + 0.15, float(line.anchor) + offset)
+            if float(w0.start) - exp_s <= 3.0:  # type: ignore[arg-type]
+                continue
+            f_lo = max(0, int((exp_s - 0.30) / frame_s))
+            f_hi = min(n, int((float(w0.start) - 0.15) / frame_s))  # type: ignore[arg-type]
+            act_frames = [
+                f for f in range(f_lo, f_hi) if active[f] or (has_db and levels_db[f] >= -26.0)
+            ]
+            if len(act_frames) * frame_s >= 1.0:
+                new_s = max(prev_end + 0.05, act_frames[0] * frame_s)
+                if new_s < float(w0.start) - 1.0:  # type: ignore[arg-type]
+                    w0.start = round(new_s, 3)
+                    lim_e = (
+                        float(timed[1].start) - 0.05  # type: ignore[arg-type]
+                        if len(timed) > 1
+                        else float(w0.end)  # type: ignore[arg-type]
+                    )
+                    mel_end = min(lim_e, new_s + 5.95, (act_frames[-1] + 1) * frame_s)
+                    w0.end = round(max(float(w0.end), mel_end), 3)  # type: ignore[arg-type]
+                    w0.confidence = max(float(w0.confidence or 0.0), 0.70)
 
     def _make_ctc_repair(self, audio: Path, language: str, active: list[bool]):
         """Lazy monotonic 20ms CTC Viterbi aligner (silence-masked) inside bounded windows."""

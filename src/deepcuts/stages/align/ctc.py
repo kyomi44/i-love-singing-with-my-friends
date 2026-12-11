@@ -190,7 +190,14 @@ class CtcAligner:
                 emissions, ws, t0, t1, language, "edges"
             ),
         )
-        fit_to_voicing(out, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0)
+        fit_to_voicing(
+            out,
+            feats.active,
+            feats.f0_voiced,
+            feats.frame_s,
+            has_f0=feats.has_f0,
+            levels_db=feats.levels_db,
+        )
         snap_to_onsets(
             out,
             feats.onset_strength,
