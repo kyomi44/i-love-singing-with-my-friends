@@ -225,3 +225,53 @@ def test_fixes_for_all_five_catalogue_failure_modes():
 
     assert _cuda_dtype(FakeTorch, "cuda") == "fp16"
     assert _cuda_dtype(FakeTorch, "cpu") == "fp32"
+
+
+def test_ballad_held_notes_and_anchored_line_bounds_never_collapse_early():
+    from deepcuts.evals import ready_for_publish
+
+    # Reproduces Cameron Winter - Drinking Age (Studio & Carnegie Hall):
+    # 1) Held ballad opening note ("Ohh," 74.80-80.50s across continuous active vocals) must NOT
+    #    be chopped to 80.84s by rule 1c.
+    # 2) Collapsed/unaligned words on L2 (anc=65.89) and L3 (anc=72.06) with `line_bounds` must
+    #    never merge or drag backward into L1's tail at 54.56s!
+    fs = 0.02
+    active = [True] * int(90.0 / fs)
+    nuclei = [53.2, 54.0, 54.3, 65.9, 72.1, 72.6, 73.0, 73.4, 74.8, 80.9]
+    lines = [
+        Line(
+            words=[W("everything", 53.16, 54.00), W("is", 54.00, 54.24), W("lying", 54.24, 54.56)],
+            anchor=53.64,
+        ),
+        Line(words=[W("Today", None, None)], anchor=65.89),
+        Line(
+            words=[
+                W("I", 72.10, 72.10, 0.05),
+                W("met", 72.10, 72.10, 0.05),
+                W("who", 73.22, 74.00, 0.85),
+            ],
+            anchor=72.06,
+        ),
+        Line(words=[W("Ohh,", 74.80, 80.20, 0.85), W("hm", 80.20, 82.00, 0.85)], anchor=74.80),
+    ]
+    bounds = [(53.14, 56.03), (65.39, 71.50), (71.56, 74.50), (74.55, 82.63)]
+    repair_pileups(lines, active, nuclei, fs, duration=90.0, line_bounds=bounds)
+
+    assert lines[1].words[0].start >= 65.39
+    assert lines[2].words[0].start >= 71.56
+    # Held ballad "Ohh," stays anchored at 74.80s!
+    assert abs(lines[3].words[0].start - 74.80) < 0.05
+
+    # Also verify check_alignment catches >6.5s anchor_drift as blocking error even at 72% inliers
+    drifted = [
+        Line(words=[W("a", 10.0, 11.0)], anchor=10.0),
+        Line(words=[W("b", 20.0, 21.0)], anchor=20.0),
+        Line(words=[W("c", 30.0, 31.0)], anchor=30.0),
+        Line(words=[W("d", 40.0, 41.0)], anchor=40.0),
+        Line(words=[W("e", 50.0, 51.0)], anchor=50.0),
+        Line(words=[W("f", 60.0, 61.0)], anchor=60.0),
+        Line(words=[W("g", 61.5, 62.0)], anchor=70.0),  # -8.5s collapse
+        Line(words=[W("h", 62.2, 63.0)], anchor=82.0),  # -19.8s collapse
+    ]
+    ok, blocking = ready_for_publish(drifted)
+    assert not ok and any(iss.code == "anchor_drift" for iss in blocking)

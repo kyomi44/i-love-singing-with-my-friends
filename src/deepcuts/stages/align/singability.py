@@ -208,7 +208,7 @@ def distribute_on_syllable_nuclei(
         i0 = min(m - 1, int(round(acc / total_w * (m - 1))))
         acc += wt
         i1 = min(m - 1, max(i0, int(round(acc / total_w * (m - 1)))))
-        s = timeline[i0]
+        s = max(span_start, timeline[i0])
         e = timeline[i1] + frame_s
         raw_starts.append(s)
         raw_ends.append(max(e, s + 0.05))
@@ -254,6 +254,7 @@ def repair_pileups(
     *,
     duration: float | None = None,
     realign_fn: RepairCallback | None = None,
+    line_bounds: list[tuple[float, float]] | None = None,
 ) -> int:
     """Detect and repair collapsed/piled-up words and frozen-neighbor spans in place.
 
@@ -329,7 +330,20 @@ def repair_pileups(
             and "-" not in w.text
             and dur > 1.35
         ):
-            bad[idx] = True
+            # Only flag a long line-initial short word when it stretched across dead silence
+            # (e.g. "I" spanning a 5s instrumental gap), never when a ballad singer genuinely
+            # holds the opening syllable ("Ohhhhh", "Thiiiis", "Frooom").
+            stretched_silence = True
+            if active and frame_s > 0:
+                f0 = max(0, int(w.start / frame_s))
+                f1 = min(len(active), max(f0 + 1, int(round(w.end / frame_s))))
+                act_frames = [f for f in range(f0, f1) if active[f]]
+                act_ratio = len(act_frames) / max(1, f1 - f0)
+                lead_sil = ((act_frames[0] - f0) * frame_s) if act_frames else dur
+                if lead_sil < 0.45 and act_ratio >= 0.55:
+                    stretched_silence = False
+            if stretched_silence:
+                bad[idx] = True
         elif "-" in w.text and dur <= 0.20 and idx + 1 < n and flat[idx + 1][0] == li:
             nxt_w = flat[idx + 1][2]
             if nxt_w.start is not None and (nxt_w.start - w.end) >= 1.0:
@@ -351,26 +365,29 @@ def repair_pileups(
                 for k in idxs:
                     bad[k] = True
 
-    # Also catch an entire line frozen over an absurdly long span (> 10s with > 4s single word)
-    # when adjacent to collapsed words (e.g. Standing on the Corner lines 22-24).
-    for idx, (_, _, w) in enumerate(flat):
+    # Also catch a word frozen over an absurdly long span when adjacent to collapsed words on the
+    # same line (or ungrounded multi-line span), never infecting an anchored neighboring line.
+    for idx, (li, _, w) in enumerate(flat):
         if bad[idx] or w.start is None or w.end is None:
             continue
         dur = w.end - w.start
         syl = estimate_syllables(w.text)
         expected = max(0.5, 0.35 * syl)
-        # If this word stretched way past its expected length AND neighbours a collapsed word,
-        # it absorbed the collapsed word's time — include it in the repair span!
-        adj_bad = (idx > 0 and bad[idx - 1]) or (idx + 1 < n and bad[idx + 1])
-        if adj_bad and dur > max(1.3, 3.0 * expected):
+        same_prev = idx > 0 and bad[idx - 1] and (line_bounds is None or flat[idx - 1][0] == li)
+        same_next = idx + 1 < n and bad[idx + 1] and (line_bounds is None or flat[idx + 1][0] == li)
+        if (same_prev or same_next) and dur > max(1.3, 3.0 * expected):
             bad[idx] = True
 
     if not any(bad):
         return 0
 
-    # 2. Group contiguous bad indices (bridging isolated 1-word islands if sandwiched).
+    # 2. Group contiguous bad indices (bridging isolated 1-word islands within the same line).
     for idx in range(1, n - 1):
-        if bad[idx - 1] and bad[idx + 1]:
+        if (
+            bad[idx - 1]
+            and bad[idx + 1]
+            and (line_bounds is None or flat[idx - 1][0] == flat[idx][0] == flat[idx + 1][0])
+        ):
             bad[idx] = True
 
     repaired = 0
@@ -380,7 +397,10 @@ def repair_pileups(
             i += 1
             continue
         j = i
+        base_li = flat[i][0]
         while j < n and bad[j]:
+            if line_bounds is not None and flat[j][0] != base_li:
+                break
             j += 1
 
         # Determine physical window [lo, hi] bounded by the neighbouring good words.
@@ -402,9 +422,27 @@ def repair_pileups(
             else (max(raw_ends) if raw_ends else song_end)
         )
 
+        # When per-line grounded/anchored windows exist, never drag a line earlier than its
+        # verified window start (e.g. across a 10s ballad pause into the previous line's tail)
+        # or spill past its window ceiling.
+        has_line_bound = line_bounds is not None and 0 <= base_li < len(line_bounds)
+        if has_line_bound:
+            b_lo, b_hi = line_bounds[base_li]  # type: ignore[index]
+            lo = max(lo, b_lo)
+            if next_good is None or (j < n and flat[j][0] > base_li):
+                if not (next_good and next_good.start is not None):
+                    hi = max(hi, b_hi)
+                hi = min(hi, b_hi)
+
         # Never pull a line-initial word backward across an inter-line silent pause (>=250ms)
-        # into the previous line's reverb tail.
-        if i > 0 and flat[i - 1][0] < flat[i][0] and hi - lo > 0.6 and active:
+        # into the previous line's reverb tail (when ungrounded by per-line LRC bounds).
+        if (
+            not has_line_bound
+            and i > 0
+            and flat[i - 1][0] < flat[i][0]
+            and hi - lo > 0.6
+            and active
+        ):
             f_lo = max(0, int(lo / frame_s))
             f_hi = min(len(active), int(round(hi / frame_s)))
             min_sil_frames = max(1, int(round(0.25 / frame_s)))
@@ -421,12 +459,13 @@ def repair_pileups(
             if last_sil_end is not None and last_sil_end * frame_s < hi - 0.12:
                 lo = max(lo, last_sil_end * frame_s)
 
-        # Cap overly wide open edges so a failed first/last word doesn't eat a 2-minute intro/outro.
+        # Cap overly wide open or cross-line edges so a failed word doesn't eat a long pause/outro.
         est_dur = sum(estimate_syllables(w.text) for w in span_words) * 0.45
+        open_tail = next_good is None or (has_line_bound and j < n and flat[j][0] > base_li)
         if prev_good is None and hi - lo > max(12.0, est_dur * 3.0):
             lo = max(0.0, hi - max(6.0, est_dur * 1.5))
-        if next_good is None and hi - lo > max(12.0, est_dur * 3.0):
-            hi = min(song_end, lo + max(6.0, est_dur * 1.5))
+        if open_tail and hi - lo > max(6.0 if has_line_bound else 12.0, est_dur * 3.5):
+            hi = min(song_end, hi, lo + max(3.5 if has_line_bound else 6.0, est_dur * 2.2))
         # Also cap an interior single line-initial word so it never sits >1.2s before word 2.
         if (
             len(span_words) == 1
@@ -446,6 +485,11 @@ def repair_pileups(
             need = max(0.24 * len(span_words), est_dur * 0.75)
             max_hi = next_good.start if (next_good and next_good.start is not None) else song_end
             min_lo = prev_good.end if (prev_good and prev_good.end is not None) else 0.0
+            if has_line_bound:
+                b_lo, b_hi = line_bounds[base_li]  # type: ignore[index]
+                min_lo = max(min_lo, b_lo)
+                if next_good is None or (j < n and flat[j][0] > base_li):
+                    max_hi = min(max_hi, b_hi)
             hi = min(max_hi, max(hi, lo + need))
             if hi - lo < need and lo > min_lo:
                 lo = max(min_lo, hi - need)

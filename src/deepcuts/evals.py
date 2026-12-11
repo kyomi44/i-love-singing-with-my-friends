@@ -252,8 +252,9 @@ def check_alignment(
                     )
                 )
 
-    # Anchor drift: if >=6 lines carry consistent LRC anchors (>=80% within 1.2s of median shift),
-    # flag any interior line that jumped >3.0s away from its expected shifted anchor (e.g. chorus steal).
+    # Anchor drift: if >=6 lines carry consistent LRC anchors (>=55% and >=5 lines within 1.5s of
+    # median shift), flag any line that jumped >4.0s away from its expected shifted anchor, and
+    # quarantine extreme (>6.5s) multi-line collapses as errors.
     anchored_pairs = [
         (i, float(ln.start) - float(ln.anchor))
         for i, ln in enumerate(lines)
@@ -262,17 +263,18 @@ def check_alignment(
     if len(anchored_pairs) >= 6:
         deltas = [d for _, d in anchored_pairs]
         med_d = statistics.median(deltas)
-        inliers = sum(1 for d in deltas if abs(d - med_d) <= 1.2)
-        if inliers / len(deltas) >= 0.80:
+        inliers = sum(1 for d in deltas if abs(d - med_d) <= 1.5)
+        if inliers >= 5 and (inliers / len(deltas)) >= 0.55:
             for i, d in anchored_pairs:
                 drift = d - med_d
                 if abs(drift) > 4.0:
+                    sev: Literal["error", "warn"] = "error" if abs(drift) > 6.5 else "warn"
                     issues.append(
                         HealthIssue(
                             "anchor_drift",
                             i,
                             f"line start drifted {drift:+.2f}s from LRC consensus ({med_d:+.2f}s)",
-                            severity="warn",
+                            severity=sev,
                         )
                     )
 

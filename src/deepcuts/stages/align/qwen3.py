@@ -360,8 +360,12 @@ class Qwen3Aligner:
             nxt_starts = [
                 w.start for nxt_ln in out[li + 1 :] for w in nxt_ln.words if w.start is not None
             ]
-            hi = nxt_starts[0] if nxt_starts else min(feats.duration, float(mw[-1].end) + 2.5)  # type: ignore[arg-type]
+            raw_hi = (
+                nxt_starts[0] if nxt_starts else min(feats.duration, float(mw[-1].end) + 2.5)  # type: ignore[arg-type]
+            )
             lo = float(mw[-1].end)  # type: ignore[arg-type]
+            max_paren_span = max(1.0, 0.48 * len(pwords))
+            hi = min(raw_hi, lo + max_paren_span)
             min_need = max(0.32, 0.10 * len(pwords))
             if hi - lo < min_need:
                 last_w = mw[-1]
@@ -387,8 +391,12 @@ class Qwen3Aligner:
         nuclei = detect_syllable_nuclei(
             feats.levels_db, feats.onset_strength, feats.active, feats.frame_s
         )
+        per_line_chunks = use_anchored or (has_anchors and offset is not None)
+        line_bounds = [(m.start, m.end) for m in matches] if per_line_chunks else None
         ctc_repair = self._make_ctc_repair(audio, language, feats.active)
-        self._refine_lines_with_ctc(out, feats.active, feats.frame_s, ctc_repair)
+        self._refine_lines_with_ctc(
+            out, feats.active, feats.frame_s, ctc_repair, line_bounds=line_bounds
+        )
         repaired = repair_pileups(
             out,
             feats.active,
@@ -396,6 +404,7 @@ class Qwen3Aligner:
             feats.frame_s,
             duration=feats.duration,
             realign_fn=ctc_repair,
+            line_bounds=line_bounds,
         )
         if repaired:
             log.info("singability repair fixed %d collapsed/frozen span(s)", repaired)
@@ -417,7 +426,13 @@ class Qwen3Aligner:
         return out, offset
 
     def _refine_lines_with_ctc(
-        self, lines: list[Line], active: list[bool], frame_s: float, ctc_repair
+        self,
+        lines: list[Line],
+        active: list[bool],
+        frame_s: float,
+        ctc_repair,
+        *,
+        line_bounds: list[tuple[float, float]] | None = None,
     ) -> None:
         """Refine intra-line word boundaries at 20ms CTC resolution inside Qwen3's line windows.
 
@@ -444,6 +459,9 @@ class Qwen3Aligner:
             clean_start = act_frames[0] * frame_s if act_frames else line.start
             ws = max(prev_end, clean_start - 0.12)
             we = min(next_start, line.end + 0.20)
+            if line_bounds is not None and i < len(line_bounds):
+                ws = max(ws, line_bounds[i][0])
+                we = min(we, line_bounds[i][1])
             if we - ws < 0.20:
                 continue
             trial = [w.model_copy(deep=True) for w in line.words]
