@@ -80,6 +80,7 @@ echo "==> Ensuring Artifact Registry repo '${REPO}' and GCS weights bucket 'gs:/
 echo "==> Building GPU worker image via Cloud Build..."
 "${GC[@]}" builds submit \
   --region="${REGION}" \
+  --gcs-source-staging-dir="gs://${MODELS_BUCKET}/cloudbuild-source" \
   --config=<(cat <<YAML
 steps:
   - name: 'gcr.io/cloud-builders/docker'

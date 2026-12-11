@@ -134,6 +134,40 @@ class Pipeline:
         self._done("lyrics", f"{len(lyr.lines)} lines transcribed — please proof-read {path.name}")
         return lyr
 
+    def gemini_lyrics(self, song: SongDir, stems: StemSet, draft: Lyrics | None = None) -> Lyrics:
+        """Audio-verify or transcribe lyrics from vocals.wav using Gemini (AI Studio)."""
+        from deepcuts.stages.lyrics.gemini import transcribe_or_verify_lyrics
+
+        mode = self.cfg.lyrics.mode
+        if mode not in ("verify", "transcribe"):
+            mode = "verify" if draft is not None else "transcribe"
+        meta = song.load_meta()
+        draft_text: str | None = None
+        if mode == "verify" and draft is not None and draft.path and draft.path.exists():
+            draft_text = draft.path.read_text(encoding="utf-8")
+            backup = song.root / f"lyrics.official{draft.path.suffix}"
+            if not backup.exists():
+                backup.write_text(draft_text, encoding="utf-8")
+
+        label = (
+            "Verifying lyrics against vocals (Gemini)"
+            if mode == "verify"
+            else "Transcribing vocals (Gemini)"
+        )
+        with self._step(label):
+            content, kind, source = transcribe_or_verify_lyrics(
+                stems.vocals,
+                meta,
+                mode=mode,  # type: ignore[arg-type]
+                draft_lyrics=draft_text,
+                model=self.cfg.lyrics.gemini_model,
+                api_key_env=self.cfg.lyrics.gemini_api_key_env,
+            )
+        path = song.write_lyrics(content, kind, source)
+        lyr = load_lyrics_file(path, source)
+        self._done("lyrics", f"{len(lyr.lines)} lines via {source}")
+        return lyr
+
     def align(self, song: SongDir, lyrics: Lyrics, stems: StemSet) -> Alignment:
         meta = song.load_meta()
         stem = alignment_stem(stems, self.cfg.align)
@@ -260,13 +294,22 @@ class Pipeline:
         """`media`: {"cover"|"background": file to import, or None to clear that slot}."""
         song = self.ingest(source, artist, title, album)
         self.set_media(song, media or {})
-        lyrics = self.lyrics(song, lyrics_file)
-        if lyrics is None and not self.cfg.lyrics.asr_fallback:
+        mode = self.cfg.lyrics.mode
+        lyrics = (
+            None
+            if (mode == "transcribe" and lyrics_file is None)
+            else self.lyrics(song, lyrics_file)
+        )
+        if lyrics is None and mode == "official" and not self.cfg.lyrics.asr_fallback:
             raise LyricsNotFound(
                 f"no lyrics for {song.name}. Drop a lyrics.txt / lyrics.lrc into {song.root} "
-                "(or pass --lyrics FILE, or use --asr) and run the same command again."
+                "(or pass --lyrics FILE, --lyrics-mode transcribe, or --asr) and run again."
             )
         stems = self.separate(song)
+        if mode in ("verify", "transcribe") and lyrics_file is None:
+            existing_src = song.lyrics_source() or ""
+            if self.forced("lyrics") or not existing_src.startswith(f"gemini:{mode}"):
+                lyrics = self.gemini_lyrics(song, stems, draft=lyrics)
         if lyrics is None:
             lyrics = self.asr(song, stems)
         aln = self.align(song, lyrics, stems)

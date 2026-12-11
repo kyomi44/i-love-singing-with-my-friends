@@ -46,7 +46,8 @@ ForceOpt = Annotated[
 ]
 SongArg = Annotated[str, typer.Argument(help="Song folder, or any unique part of its name.")]
 ComputeOpt = Annotated[
-    str | None, typer.Option("--compute", help="Where GPU stages run: local | modal | worker.")
+    str | None,
+    typer.Option("--compute", help="Where GPU stages run: local | modal | worker | gcp | auto."),
 ]
 
 
@@ -134,6 +135,13 @@ def make(
     lyrics: Annotated[
         Path | None, typer.Option("--lyrics", "-l", help=".lrc or .txt to use.")
     ] = None,
+    lyrics_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--lyrics-mode",
+            help="official | verify (Gemini audio-check) | transcribe (Gemini audio-only)",
+        ),
+    ] = None,
     language: Annotated[str | None, typer.Option(help="ISO 639-3, e.g. eng, fra, jpn.")] = None,
     backing: Annotated[str | None, typer.Option(help="keep | remove backing vocals.")] = None,
     separator: Annotated[str | None, typer.Option(help="local | mvsep")] = None,
@@ -176,6 +184,7 @@ def make(
             "align.stem": stem,
             "diarize.enabled": diarize,
             "lyrics.asr_fallback": True if asr else None,
+            "lyrics.mode": lyrics_mode,
             "render.guide_vocals": guide_vocals,
             "render.background": background,
             "render.video": False if no_video else None,
@@ -193,17 +202,30 @@ def make(
 def lyrics_cmd(
     song: SongArg,
     file: Annotated[Path | None, typer.Option("--file", help="Use this .lrc/.txt instead.")] = None,
+    mode: Annotated[
+        str | None,
+        typer.Option(
+            "--mode", help="official | verify (Gemini audio-check) | transcribe (Gemini audio-only)"
+        ),
+    ] = None,
     refetch: Annotated[
         bool, typer.Option("--refetch", help="Look lyrics up again online.")
     ] = False,
+    compute: ComputeOpt = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Fetch or replace a song's lyrics (then edit lyrics.lrc/.txt by hand if needed)."""
-    cfg = _cfg(config)
+    """Fetch, audio-verify, transcribe, or replace a song's lyrics."""
+    cfg = _cfg(config, compute=compute, **{"lyrics.mode": mode})
     sd = _song(song, cfg)
-    lyr = Pipeline(cfg, ["lyrics"] if refetch else [], err).lyrics(sd, file)
+    pipe = Pipeline(cfg, ["lyrics"] if refetch else [], err)
+    if cfg.lyrics.mode in ("verify", "transcribe") and file is None:
+        draft = pipe.lyrics(sd) if cfg.lyrics.mode == "verify" else None
+        stems = pipe.separate(sd)
+        lyr = pipe.gemini_lyrics(sd, stems, draft=draft)
+    else:
+        lyr = pipe.lyrics(sd, file)
     if lyr is None:
-        raise DeepcutsError("no lyrics found; pass --file")
+        raise DeepcutsError("no lyrics found; pass --file or --mode transcribe")
     out.print(lyr.path)
 
 

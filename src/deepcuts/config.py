@@ -88,6 +88,12 @@ class LyricsConfig(BaseModel):
     asr_fallback: bool = False
     """Transcribe the vocal stem with WhisperX when no lyrics are found anywhere."""
     asr_model: str = "large-v3"
+    mode: Literal["official", "verify", "transcribe"] = "official"
+    """official = published LRCLIB/syncedlyrics; verify = audio-verify published lyrics against
+    vocals.wav via Gemini (fixes live variations, drops phantom echoes & fake phonetic filler);
+    transcribe = transcribe directly from vocals.wav via Gemini."""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_api_key_env: str = "GEMINI_API_KEY"
 
 
 class AlignConfig(BaseModel):

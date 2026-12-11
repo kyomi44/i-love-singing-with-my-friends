@@ -99,3 +99,57 @@ def test_pick_candidate_prefers_synced_within_tolerance():
     assert pick_candidate(cands, 200, 3.0)["id"] == 3
     assert pick_candidate(cands, None, 3.0)["id"] in (2, 3)
     assert pick_candidate([], 200, 3.0) is None
+
+
+def test_gemini_lyrics_verify_and_fence_cleanup(tmp_path, monkeypatch):
+    import httpx
+
+    from deepcuts.stages.lyrics import gemini as g
+
+    cleaned = g._clean_response_text(
+        "```lrc\nHere you go:\n[00:01.00] First line\n[00:05.50] Second line\n```"
+    )
+    assert cleaned == "[00:01.00] First line\n[00:05.50] Second line\n"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-ai-studio-key")
+    monkeypatch.setattr(g, "_encode_vocals_mp3", lambda p: b"ID3fake-mp3")
+
+    class FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "[00:00.10] I don't know if I'm\n[00:11.70] Ever gonna stop\n"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    seen = {}
+
+    def fake_post(url, params=None, json=None, timeout=None):
+        seen["url"] = url
+        seen["key"] = params["key"]
+        seen["prompt"] = json["contents"][0]["parts"][1]["text"]
+        return FakeResp()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    meta = SongMeta(artist="Cameron Winter", title="Drinking Age", duration=211.0, source="x")
+    content, kind, src = g.transcribe_or_verify_lyrics(
+        tmp_path / "vocals.wav",
+        meta,
+        mode="verify",
+        draft_lyrics="[00:00.01] I don't know if I'm\n[02:55.13] Ohh, ohh, mah-mah-mah-mah, hm, hm\n",
+    )
+    assert kind == "lrc"
+    assert src == "gemini:verify:gemini-2.5-flash"
+    assert "mah-mah-mah-mah" in seen["prompt"]
+    assert len(parse_lrc(content)) == 2
