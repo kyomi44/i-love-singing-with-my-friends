@@ -92,7 +92,7 @@ class LyricsConfig(BaseModel):
     """official = published LRCLIB/syncedlyrics; verify = audio-verify published lyrics against
     vocals.wav via Gemini (fixes live variations, drops phantom echoes & fake phonetic filler);
     transcribe = transcribe directly from vocals.wav via Gemini."""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
     gemini_api_key_env: str = "GEMINI_API_KEY"
 
 

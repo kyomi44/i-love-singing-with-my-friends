@@ -109,7 +109,7 @@ def transcribe_or_verify_lyrics(
     *,
     mode: Literal["verify", "transcribe"] = "verify",
     draft_lyrics: str | None = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash",
     api_key_env: str = "GEMINI_API_KEY",
     timeout: float = 120.0,
 ) -> tuple[str, str, str]:

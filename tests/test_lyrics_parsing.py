@@ -150,6 +150,6 @@ def test_gemini_lyrics_verify_and_fence_cleanup(tmp_path, monkeypatch):
         draft_lyrics="[00:00.01] I don't know if I'm\n[02:55.13] Ohh, ohh, mah-mah-mah-mah, hm, hm\n",
     )
     assert kind == "lrc"
-    assert src == "gemini:verify:gemini-2.5-flash"
+    assert src == "gemini:verify:gemini-3.5-flash"
     assert "mah-mah-mah-mah" in seen["prompt"]
     assert len(parse_lrc(content)) == 2
