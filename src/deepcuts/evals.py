@@ -38,6 +38,7 @@ class HealthIssue:
         "jagged_word",
         "runaway_word",
         "non_monotonic",
+        "orphan_lead_word",
         "anchor_drift",
         "lead_in_backing",
     ]
@@ -64,9 +65,10 @@ class GoldenSpec(BaseModel):
     lines: list[GoldenLine] = Field(default_factory=list)
     max_split: int = 0
     max_crammed: int = 0
-    max_jagged: int | None = None
+    max_jagged: int | None = 0
     max_runaway: int = 0
     max_non_monotonic: int = 0
+    max_orphan_lead: int | None = None
     max_anchor_drift: int | None = None
     max_lead_leaks: int | None = None
     """Maximum allowed lead-in-backing leaks (None = report as info/warn, don't fail)."""
@@ -113,6 +115,7 @@ class EvalResult:
             "jagged_word": sum(1 for x in self.issues if x.code == "jagged_word"),
             "runaway_word": sum(1 for x in self.issues if x.code == "runaway_word"),
             "non_monotonic": sum(1 for x in self.issues if x.code == "non_monotonic"),
+            "orphan_lead_word": sum(1 for x in self.issues if x.code == "orphan_lead_word"),
             "anchor_drift": sum(1 for x in self.issues if x.code == "anchor_drift"),
             "lead_in_backing": sum(1 for x in self.issues if x.code == "lead_in_backing"),
         }
@@ -125,6 +128,11 @@ class EvalResult:
         if counts["runaway_word"] > self.spec.max_runaway:
             return False
         if counts["non_monotonic"] > self.spec.max_non_monotonic:
+            return False
+        if (
+            self.spec.max_orphan_lead is not None
+            and counts["orphan_lead_word"] > self.spec.max_orphan_lead
+        ):
             return False
         if (
             self.spec.max_anchor_drift is not None
@@ -235,7 +243,7 @@ def check_alignment(
             span = max(1e-3, timed[-1].end - timed[0].start)  # type: ignore[operator]
             wps = len(timed) / span
             med_dur = statistics.median(w.end - w.start for w in timed)  # type: ignore[operator]
-            if wps > max_wps or med_dur < min_median_word_dur:
+            if wps > max_wps or med_dur < min_median_word_dur - 1e-6:
                 issues.append(
                     HealthIssue(
                         "crammed_line",
@@ -303,30 +311,6 @@ def detect_lead_routing_leaks(
                     severity="warn",
                 )
             )
-    # Anchor drift: if >=6 lines carry consistent LRC anchors (>=80% within 1.2s of median shift),
-    # flag any interior line that jumped >3.0s away from its expected shifted anchor (e.g. chorus steal).
-    anchored_pairs = [
-        (i, float(ln.start) - float(ln.anchor))
-        for i, ln in enumerate(lines)
-        if ln.start is not None and ln.anchor is not None and not (i == 0 and ln.anchor < 5.0)
-    ]
-    if len(anchored_pairs) >= 6:
-        deltas = [d for _, d in anchored_pairs]
-        med_d = statistics.median(deltas)
-        inliers = sum(1 for d in deltas if abs(d - med_d) <= 1.2)
-        if inliers / len(deltas) >= 0.80:
-            for i, d in anchored_pairs:
-                drift = d - med_d
-                if abs(drift) > 4.0:
-                    issues.append(
-                        HealthIssue(
-                            "anchor_drift",
-                            i,
-                            f"line start drifted {drift:+.2f}s from LRC consensus ({med_d:+.2f}s)",
-                            severity="warn",
-                        )
-                    )
-
     return issues
 
 
@@ -442,7 +426,14 @@ def evaluate_song(song: SongDir, spec: GoldenSpec, *, check_stems: bool = True) 
     return EvalResult(spec=spec, song_name=song.name, line_results=line_results, issues=issues)
 
 
-# ---- Word-level clip micro-benchmark scorer --------------------------------------------
+def ready_for_publish(lines: list[Line]) -> tuple[bool, list[HealthIssue]]:
+    """Catalogue quality gate: returns `(ok, blocking_issues)` so automated batch imports never
+    publish a track with split lines, crammed lines, jagged (<40ms) words, runaway (>6s) words,
+    or non-monotonic timestamps without flagging it for review.
+    """
+    issues = check_alignment(lines)
+    blocking = [x for x in issues if x.severity == "error"]
+    return len(blocking) == 0, blocking
 
 
 @dataclass

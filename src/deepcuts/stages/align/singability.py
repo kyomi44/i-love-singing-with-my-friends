@@ -228,6 +228,14 @@ def distribute_on_syllable_nuclei(
                 if k > 0 and raw_ends[k - 1] > snapped:
                     raw_ends[k - 1] = snapped
 
+    for k in range(1, len(words)):
+        if raw_starts[k] < raw_ends[k - 1]:
+            if raw_starts[k] >= raw_starts[k - 1] + 0.05:
+                raw_ends[k - 1] = raw_starts[k]
+            else:
+                raw_starts[k] = raw_ends[k - 1]
+                raw_ends[k] = max(raw_ends[k], raw_starts[k] + 0.05)
+
     for w, s, e in zip(words, raw_starts, raw_ends, strict=True):
         w.start = round(s, 3)
         w.end = round(max(e, s + 0.05), 3)
@@ -305,6 +313,44 @@ def repair_pileups(
                 bad[idx] = True
                 bad[idx + 1] = True
 
+    # 1c. Catch abnormally stretched line-initial short words (>1.35s on <=4 chars, e.g. "I"
+    # stretched 5.06s across an instrumental gap on The Dare - Girls L26/L27) and collapsed
+    # melisma hyphenations (`why-y` crushed to <=0.18s followed by a >=1.2s voiced gap).
+    for idx, (li, wi, w) in enumerate(flat):
+        if bad[idx] or w.start is None or w.end is None:
+            continue
+        dur = w.end - w.start
+        alpha = "".join(ch for ch in w.text.lower() if ch.isalpha())
+        if (
+            wi == 0
+            and idx + 1 < n
+            and flat[idx + 1][0] == li
+            and len(alpha) <= 4
+            and "-" not in w.text
+            and dur > 1.35
+        ):
+            bad[idx] = True
+        elif "-" in w.text and dur <= 0.20 and idx + 1 < n and flat[idx + 1][0] == li:
+            nxt_w = flat[idx + 1][2]
+            if nxt_w.start is not None and (nxt_w.start - w.end) >= 1.0:
+                bad[idx] = True
+
+    # 1d. Catch crammed lines (>=3 words on the same line compressed to >6.5 words/sec, e.g.
+    # Dean Blunt - 1 L20/L21 `Da da dadada` piled up at 12 w/s) so the whole line redistributes
+    # across active vocal nuclei.
+    by_line: dict[int, list[int]] = {}
+    for idx, (li, _, _) in enumerate(flat):
+        by_line.setdefault(li, []).append(idx)
+    for _li, idxs in by_line.items():
+        if len(idxs) < 3:
+            continue
+        ws_line = [flat[k][2] for k in idxs]
+        if all(w.start is not None and w.end is not None for w in ws_line):
+            span = max(1e-3, float(ws_line[-1].end) - float(ws_line[0].start))  # type: ignore[arg-type]
+            if (len(ws_line) / span) > 6.5:
+                for k in idxs:
+                    bad[k] = True
+
     # Also catch an entire line frozen over an absurdly long span (> 10s with > 4s single word)
     # when adjacent to collapsed words (e.g. Standing on the Corner lines 22-24).
     for idx, (_, _, w) in enumerate(flat):
@@ -381,11 +427,28 @@ def repair_pileups(
             lo = max(0.0, hi - max(6.0, est_dur * 1.5))
         if next_good is None and hi - lo > max(12.0, est_dur * 3.0):
             hi = min(song_end, lo + max(6.0, est_dur * 1.5))
+        # Also cap an interior single line-initial word so it never sits >1.2s before word 2.
+        if (
+            len(span_words) == 1
+            and flat[i][1] == 0
+            and next_good is not None
+            and j < n
+            and flat[j][0] == flat[i][0]
+            and hi - lo > 1.2
+        ):
+            lo = max(lo, hi - min(1.0, max(0.35, est_dur)))
 
-        if hi <= lo + 0.05 * len(span_words):
-            # If the bad span has almost zero room between neighbours, try pulling slightly into
-            # any silence or fall back cleanly.
-            hi = min(song_end, lo + max(0.25 * len(span_words), est_dur))
+        if hi <= lo + 0.05 * len(span_words) or (
+            len(span_words) >= 3 and (len(span_words) / max(1e-3, hi - lo)) > 6.2
+        ):
+            # If the bad/crammed span has too little room (e.g. an outro vamp crammed into 0.46s
+            # with open trailing audio), expand into active singing up to neighbour bounds.
+            need = max(0.24 * len(span_words), est_dur * 0.75)
+            max_hi = next_good.start if (next_good and next_good.start is not None) else song_end
+            min_lo = prev_good.end if (prev_good and prev_good.end is not None) else 0.0
+            hi = min(max_hi, max(hi, lo + need))
+            if hi - lo < need and lo > min_lo:
+                lo = max(min_lo, hi - need)
 
         # First try monotonic acoustic re-alignment (Two-Brain CTC fallback) if provided.
         ctc_ok = False

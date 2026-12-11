@@ -26,7 +26,7 @@ from deepcuts.stages.align.coarse import (
     transcribe_islands,
 )
 from deepcuts.stages.align.islands import Island, detect_islands, extract_vocal_features
-from deepcuts.stages.align.matching import match_words
+from deepcuts.stages.align.matching import match_words, normalize_melisma_word
 from deepcuts.stages.align.polish import (
     calibrate_confidence,
     close_legato_gaps,
@@ -148,12 +148,48 @@ def _slice_chunk(audio: Path, start: float, end: float, dst: Path) -> Path:
     return dst
 
 
-def _anchors_verified(lines: list[Line], islands: list[Island]) -> bool:
-    """True when every line has an LRC anchor and >=85% land on real vocal islands (max miss <= 4s).
+def _cuda_dtype(torch_mod, device: str):
+    """Select bfloat16 on Ampere+ (`sm_80+`), float16 on Turing/Volta (e.g. RTX 2080 `sm_75`),
+    and float32 on CPU/MPS so 8GB Turing cards get native Tensor Core speed without bf16 emulation.
+    """
+    if not device.startswith("cuda"):
+        return torch_mod.float32
+    try:
+        if torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported():
+            return torch_mod.bfloat16
+    except Exception:
+        pass
+    return torch_mod.float16
 
-    Lets default `strategy='islands'` skip noisy coarse ASR on reverbed vocals when the LRC is
-    already verified against acoustic islands, while still falling through to full ASR whenever
-    an LRC has bogus 0:00 intro stamps or wrong-edition drift.
+
+def split_inline_parenthetical(words: list[Word]) -> tuple[list[Word], list[Word]]:
+    """Split a line's words into `(main_words, trailing_parenthetical_words)`.
+
+    Songs like Black Country, New Road - Salem Sisters have trailing overlapping backing lines
+    written inline: `As the fire beneath (just pray the rain will come to pass)`. Aligning the
+    parenthetical backing words in the same 1D pass as the lead vocal steals the next lead line's
+    entrance (`Creeps` crushed to 10ms). Separating trailing `(...)` words lets Qwen3 nail the
+    lead vocal phrase cleanly, then places the trailing parenthetical echo into the inter-line
+    window before the next lead line without ever pushing the next lead line late.
+    """
+    if len(words) < 3:
+        return words, []
+    open_idx: int | None = None
+    for idx, w in enumerate(words):
+        if idx > 0 and w.text.lstrip().startswith("("):
+            open_idx = idx
+            break
+    if open_idx is None:
+        return words, []
+    if not words[-1].text.rstrip().endswith(")"):
+        return words, []
+    return words[:open_idx], words[open_idx:]
+
+
+def _anchors_verified(lines: list[Line], islands: list[Island]) -> bool:
+    """True when every line has an LRC anchor and >=80% of non-parenthetical lines land on real
+    vocal islands (allowing 1-2 short ad-lib lines like `Yeah` / `(That's what's up)` without
+    throwing away verified LRC anchors for the entire song).
     """
     if not lines or not islands or not all(line.anchor is not None for line in lines):
         return False
@@ -161,16 +197,23 @@ def _anchors_verified(lines: list[Line], islands: list[Island]) -> bool:
     if any(b < a - 0.05 for a, b in zip(anchors, anchors[1:], strict=False)):
         return False
     offset = estimate_lrc_island_offset(anchors, islands)
-    dists: list[float] = []
-    for a in anchors:
+    core_dists: list[float] = []
+    for line, a in zip(lines, anchors, strict=True):
+        txt = line.text.strip()
+        is_adlib = (txt.startswith("(") and txt.endswith(")")) or len(line.words) <= 1
         t = a + offset
         d = min(
             0.0 if (isl.start <= t <= isl.end) else min(abs(t - isl.start), abs(t - isl.end))
             for isl in islands
         )
-        dists.append(d)
-    close = sum(1 for d in dists if d <= 1.5)
-    return (close / len(dists)) >= 0.85 and max(dists) <= 4.0
+        if not is_adlib or len(lines) <= 4:
+            core_dists.append(d)
+    if not core_dists:
+        return False
+    close = sum(1 for d in core_dists if d <= 1.6)
+    sorted_d = sorted(core_dists)
+    p90 = sorted_d[min(len(sorted_d) - 1, int(0.9 * len(sorted_d)))]
+    return (close / len(core_dists)) >= 0.82 and p90 <= 3.5 and core_dists[0] <= 5.0
 
 
 class Qwen3Aligner:
@@ -188,7 +231,7 @@ class Qwen3Aligner:
         self.cfg = cfg
         self.device = device
         model_id = cfg.qwen3_model or DEFAULT_QWEN3_MODEL
-        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        dtype = _cuda_dtype(torch, device)
         device_map = "cuda:0" if device == "cuda" else device
         self.model = Qwen3ForcedAligner.from_pretrained(
             model_id,
@@ -265,16 +308,27 @@ class Qwen3Aligner:
         )
 
         # Stage 3: Fine alignment inside each bounded singing chunk via Qwen3-ForcedAligner.
+        # Trailing inline parenthetical backing phrases `Lead phrase (overlapping echo)` are
+        # held aside during the main vocal pass so they never crush the next lead line's entrance,
+        # then placed cleanly into the remaining inter-line window.
+        paren_tails: list[tuple[int, list[Word]]] = []
+        main_words_by_line: dict[int, list[Word]] = {}
+        for li, ln in enumerate(out):
+            mw, pw = split_inline_parenthetical(ln.words)
+            main_words_by_line[li] = mw
+            if pw:
+                paren_tails.append((li, pw))
+
         lang_name = qwen3_language(language)
         with tempfile.TemporaryDirectory() as td:
             tmp_dir = Path(td)
             for ci, chunk in enumerate(chunks):
-                chunk_words = [w for li in chunk.line_indices for w in out[li].words]
+                chunk_words = [w for li in chunk.line_indices for w in main_words_by_line[li]]
                 alignable = [w for w in chunk_words if is_alignable(w.text)]
                 if not alignable or chunk.end - chunk.start < 0.1:
                     continue
                 chunk_wav = _slice_chunk(audio, chunk.start, chunk.end, tmp_dir / f"chunk_{ci}.wav")
-                text = " ".join(w.text for w in alignable)
+                text = " ".join(normalize_melisma_word(w.text) for w in alignable)
                 try:
                     with self._torch.inference_mode():
                         res = self.model.align(
@@ -295,6 +349,37 @@ class Qwen3Aligner:
                         chunk.end,
                         exc,
                     )
+
+        # Place trailing inline parenthetical backing words in the window between the main phrase
+        # end and the next line's start (stealing at most 30% of the main phrase's last word if
+        # singing is back-to-back) so they never crush the next lead line.
+        for li, pwords in paren_tails:
+            mw = [w for w in main_words_by_line[li] if w.timed]
+            if not mw:
+                continue
+            nxt_starts = [
+                w.start for nxt_ln in out[li + 1 :] for w in nxt_ln.words if w.start is not None
+            ]
+            hi = nxt_starts[0] if nxt_starts else min(feats.duration, float(mw[-1].end) + 2.5)  # type: ignore[arg-type]
+            lo = float(mw[-1].end)  # type: ignore[arg-type]
+            min_need = max(0.32, 0.10 * len(pwords))
+            if hi - lo < min_need:
+                last_w = mw[-1]
+                last_dur = float(last_w.end) - float(last_w.start)  # type: ignore[arg-type]
+                borrow = min(max(0.0, last_dur - 0.18), min_need - max(0.0, hi - lo))
+                if borrow > 0:
+                    last_w.end = round(float(last_w.end) - borrow, 3)  # type: ignore[arg-type]
+                    lo = float(last_w.end)
+            hi = max(hi, lo + min_need)
+            step_p = (hi - lo) / max(1, len(pwords))
+            for k, pw in enumerate(pwords):
+                pw.start = round(lo + k * step_p, 3)
+                pw.end = round(lo + (k + 1) * step_p, 3)
+                pw.confidence = 0.35
+
+        # Free VRAM before loading 20ms CTC refinement (crucial on 8GB cards like RTX 2080).
+        if self.device.startswith("cuda"):
+            self._torch.cuda.empty_cache()
 
         # Stage 3.5: Two-brain refinement — Qwen3 nailed each line's [start, end] (even across
         # melismas), while 20ms monotonic CTC refines intra-line word flow on non-melisma lines

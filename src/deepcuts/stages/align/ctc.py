@@ -32,7 +32,7 @@ from deepcuts.stages.align.coarse import (
     transcribe_islands,
 )
 from deepcuts.stages.align.islands import detect_islands, extract_vocal_features
-from deepcuts.stages.align.matching import match_words
+from deepcuts.stages.align.matching import match_words, normalize_melisma_word
 from deepcuts.stages.align.polish import (
     calibrate_confidence,
     close_legato_gaps,
@@ -346,7 +346,7 @@ class CtcAligner:
             return False
         try:
             tokens, text_starred = self._preprocess(
-                " ".join(w.text for w in targets), language, star
+                " ".join(normalize_melisma_word(w.text) for w in targets), language, star
             )
             segments, scores, blank = cfa.get_alignments(emissions[a:b], tokens, self.tokenizer)
             spans = cfa.get_spans(tokens, segments, blank)

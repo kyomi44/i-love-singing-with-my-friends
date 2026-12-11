@@ -137,3 +137,91 @@ def test_inspect_plot_builds_self_contained_html_with_issues_and_nuclei():
     assert any(iss["code"] == "crammed_line" for iss in payload["issues"])
     html_doc = render_inspect_html(payload)
     assert '<canvas id="cv"' in html_doc and "Test Artist" in html_doc
+
+
+def test_fixes_for_all_five_catalogue_failure_modes():
+    from deepcuts.evals import check_alignment, ready_for_publish
+    from deepcuts.stages.align.matching import match_words, normalize_melisma_word
+    from deepcuts.stages.align.postprocess import clamp_long_words, enforce_monotonic
+    from deepcuts.stages.align.qwen3 import _cuda_dtype, split_inline_parenthetical
+
+    # 1. Zero 10ms jagged words after enforce_monotonic (Salem Sisters L24/L25 & Dean Blunt L11)
+    jagged_in = [
+        Line(
+            words=[
+                W("But", 40.84, 41.40),
+                W("I", 41.40, 41.92),
+                W("don't", 41.92, 41.93),
+                W("think", 41.93, 41.94),
+                W("that", 41.94, 42.16),
+            ]
+        )
+    ]
+    mono = enforce_monotonic(jagged_in, 0.08)
+    assert all((w.end - w.start) >= 0.08 - 1e-6 for w in mono[0].words)
+
+    # 2. Line-initial 1-letter word ("I") never stretches 5s across an instrumental gap (The Dare - Girls L26)
+    stretched_in = [
+        Line(
+            words=[
+                W("I", 72.16, 77.22, 0.09),
+                W("like", 77.22, 77.48, 0.7),
+                W("girls", 77.48, 78.0, 0.8),
+            ]
+        )
+    ]
+    clamped = clamp_long_words(stretched_in, 6.0)
+    assert (
+        clamped[0].words[0].start >= 76.30
+        and (clamped[0].words[0].end - clamped[0].words[0].start) <= 0.90
+    )
+
+    # 3. Trailing inline parenthetical backing vocal splits cleanly from lead phrase (Salem Sisters L24)
+    lead_line = [W(t) for t in ["As", "the", "fire", "beneath", "(just", "pray", "the", "rain)"]]
+    mw, pw = split_inline_parenthetical(lead_line)
+    assert [w.text for w in mw] == ["As", "the", "fire", "beneath"]
+    assert [w.text for w in pw] == ["(just", "pray", "the", "rain)"]
+
+    # 4. Hyphenated melismas (`why-y`, `oh-oh`) normalize cleanly for ASR/token matching
+    assert normalize_melisma_word("why-y") == "why"
+    assert normalize_melisma_word("oh-oh") == "oh"
+    assert match_words(["tell", "me", "why-y", "is"], ["tell", "me", "why", "is"]) == [0, 1, 2, 3]
+
+    # 5. Crammed outro vamps (`Da da dadada` at 12 w/s) are repaired by repair_pileups
+    fs = 0.02
+    active = [True] * 250  # 5.0s of active singing
+    nuclei = [0.2, 0.7, 1.3, 2.0, 2.6, 3.3]
+    crammed_vamp = [
+        Line(
+            words=[
+                W("Da", 1.00, 1.06, 0.15),
+                W("da", 1.06, 1.14, 0.15),
+                W("dadada", 1.14, 1.32, 0.15),
+                W("da", 1.32, 1.38, 0.15),
+                W("da", 1.38, 1.44, 0.15),
+                W("da", 1.44, 1.50, 0.15),
+            ]
+        )
+    ]
+    assert repair_pileups(crammed_vamp, active, nuclei, fs, duration=4.0) == 1
+    ok, blocking = ready_for_publish(crammed_vamp)
+    assert ok and blocking == [] and check_alignment(crammed_vamp) == []
+
+    # 6. Turing RTX 2080 (`is_bf16_supported() == False`) selects float16 instead of slow emulated bfloat16
+    class FakeCudaNoBf16:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def is_bf16_supported():
+            return False
+
+    class FakeTorch:
+        float16 = "fp16"
+        bfloat16 = "bf16"
+        float32 = "fp32"
+        cuda = FakeCudaNoBf16()
+
+    assert _cuda_dtype(FakeTorch, "cuda") == "fp16"
+    assert _cuda_dtype(FakeTorch, "cpu") == "fp32"

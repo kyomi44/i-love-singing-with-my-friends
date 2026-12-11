@@ -99,6 +99,10 @@ def run_separation(song: SongDir, cfg: Config) -> StemSet:
         from deepcuts.remote.client import separate as separate_remote
 
         return separate_remote(song, cfg)
+    if cfg.compute == "worker" and sc.backend == "local":
+        from deepcuts.remote.http_worker import separate as separate_worker
+
+        return separate_worker(song, cfg)
     backend = get_backend(cfg)
     stems = song.stems_dir
     raw = stems / "_raw"

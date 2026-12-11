@@ -57,6 +57,10 @@ def run_alignment(meta: SongMeta, lyrics: Lyrics, stems: StemSet, cfg: Config) -
         from deepcuts.remote.client import RemoteAligner
 
         aligner: Aligner = RemoteAligner(cfg)
+    elif cfg.compute == "worker":
+        from deepcuts.remote.http_worker import HttpWorkerAligner
+
+        aligner = HttpWorkerAligner(cfg)
     else:
         aligner = get_aligner(cfg.align, resolve_device(cfg.align.device))
     strategy = cfg.align.strategy

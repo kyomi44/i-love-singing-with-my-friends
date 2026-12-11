@@ -27,6 +27,7 @@ from pathlib import Path
 
 from deepcuts.models import Line
 from deepcuts.stages.align.islands import Island
+from deepcuts.stages.align.matching import normalize_melisma_word
 from deepcuts.text import is_alignable
 
 log = logging.getLogger(__name__)
@@ -67,7 +68,8 @@ class AlignmentChunk:
 
 
 def _norm(s: str) -> str:
-    return "".join(ch for ch in s.lower() if ch.isalnum())
+    s2 = normalize_melisma_word(s)
+    return "".join(ch for ch in s2.lower() if ch.isalnum())
 
 
 def word_similarity(a: str, b: str) -> float:
@@ -587,10 +589,10 @@ def _transcribe_islands_qwen3(
     except ImportError:
         return None
 
-    from deepcuts.stages.align.qwen3 import qwen3_language
+    from deepcuts.stages.align.qwen3 import _cuda_dtype, qwen3_language
 
     lang_name = qwen3_language(language)
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    dtype = _cuda_dtype(torch, device)
     device_map = "cuda:0" if device == "cuda" else device
     try:
         asr = Qwen3ASRModel.from_pretrained(
@@ -668,9 +670,12 @@ def _transcribe_islands_qwen3(
                         )
                     )
 
-    # Release ASR weights promptly so VRAM stays free for downstream alignment.
+    # Release ASR weights promptly so VRAM stays free for downstream alignment (critical on 8GB RTX 2080).
+    import gc
+
     del asr
-    if device == "cuda":
+    gc.collect()
+    if device.startswith("cuda"):
         torch.cuda.empty_cache()
 
     log.info("coarse Qwen3-ASR: %d tokens across %d vocal islands", len(tokens), len(islands))
@@ -762,6 +767,10 @@ def transcribe_islands(
                     failed = True
                     break
         if not failed or tokens:
+            import gc
+
+            del model
+            gc.collect()
             log.info(
                 "coarse ASR (%s): %d tokens across %d vocal islands",
                 fw_device,

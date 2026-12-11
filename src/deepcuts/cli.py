@@ -46,7 +46,7 @@ ForceOpt = Annotated[
 ]
 SongArg = Annotated[str, typer.Argument(help="Song folder, or any unique part of its name.")]
 ComputeOpt = Annotated[
-    str | None, typer.Option("--compute", help="Where GPU stages run: local | modal.")
+    str | None, typer.Option("--compute", help="Where GPU stages run: local | modal | worker.")
 ]
 
 
@@ -361,17 +361,35 @@ def eval_cmd(
     specs_dir: Annotated[
         Path, typer.Option("--dir", help="Directory containing golden *.json specs.")
     ] = Path("evals/golden"),
+    all_library: Annotated[
+        bool,
+        typer.Option(
+            "--all", help="Audit every aligned song in your library against strict gates."
+        ),
+    ] = False,
     stems: Annotated[
         bool, typer.Option("--stems/--no-stems", help="Also run stem-leakage checks.")
     ] = True,
     config: ConfigOpt = None,
 ) -> None:
-    """Run golden regression evals (or ad-hoc health checks for a single song) in your library."""
+    """Run golden regression evals (or `--all` to audit every aligned song in your library)."""
     from deepcuts.evals import GoldenSpec, evaluate_song, load_golden_specs
 
     cfg = _cfg(config)
     specs = load_golden_specs(specs_dir) if specs_dir.exists() else []
-    if song is not None:
+    if all_library:
+        by_name: dict[str, GoldenSpec] = {}
+        for s in specs:
+            try:
+                sd_m = resolve_song(s.song, cfg.library_path)
+                by_name[sd_m.name] = s
+            except FileNotFoundError:
+                by_name[s.song] = s
+        for d in sorted(p for p in cfg.library_path.glob("*/") if (p / "alignment.json").exists()):
+            if d.name not in by_name:
+                by_name[d.name] = GoldenSpec(song=d.name)
+        specs = list(by_name.values())
+    elif song is not None:
         q = song.lower()
         matched_specs = [s for s in specs if q in s.song.lower()]
         if matched_specs:
@@ -473,6 +491,106 @@ def serve(
         httpd.server_close()
 
 
+@app.command()
+def worker(
+    host: Annotated[
+        str, typer.Option(help="Bind address (use 0.0.0.0 for LAN / Tailscale).")
+    ] = "0.0.0.0",
+    port: Annotated[int, typer.Option(help="HTTP port for the GPU worker.")] = 8787,
+    device: Annotated[str, typer.Option(help="auto | cuda | mps | cpu")] = "auto",
+    config: ConfigOpt = None,
+) -> None:
+    """Run a self-hosted GPU worker daemon (e.g. on a spare RTX 2080 PC) for `--compute worker`."""
+    from deepcuts.remote.http_worker import LocalGpuEngine, make_worker_server
+
+    cfg = _cfg(config)
+    tok = os.environ.get(cfg.worker.token_env, "").strip() or None
+    eng = LocalGpuEngine(device=device)
+    srv = make_worker_server(host, port, token=tok, device=device, engine=eng)
+    auth_note = f"auth=${cfg.worker.token_env}" if tok else "no auth token (LAN mode)"
+    out.print(
+        f"deepcuts GPU worker listening on [bold]http://{host}:{port}[/] "
+        f"({eng.gpu_name}, {eng.vram_gb:.1f} GB VRAM, device={eng.device}, {auth_note})"
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+@app.command("batch")
+def batch_cmd(
+    inputs: Annotated[
+        list[Path],
+        typer.Argument(
+            help="Audio files or folders of audio files (.flac/.mp3/.wav/.m4a) to process."
+        ),
+    ],
+    compute: ComputeOpt = None,
+    aligner: Annotated[str | None, typer.Option(help="qwen3 | ctc | whisperx")] = None,
+    no_video: Annotated[
+        bool,
+        typer.Option(
+            "--no-video/--video", help="Skip MP4 render (fast stem + JSON catalogue mode)."
+        ),
+    ] = True,
+    force: ForceOpt = [],
+    config: ConfigOpt = None,
+) -> None:
+    """Batch-import tracks through separation + alignment + strict `ready_for_publish` quality gate."""
+    from deepcuts.evals import ready_for_publish
+
+    cfg = _cfg(
+        config,
+        compute=compute,
+        **{"align.aligner": aligner, "render.video": False if no_video else None},
+    )
+    exts = {".flac", ".mp3", ".wav", ".m4a", ".ogg", ".opus", ".aac"}
+    files: list[Path] = []
+    for p in inputs:
+        if p.is_dir():
+            files.extend(
+                sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in exts)
+            )
+        elif p.is_file():
+            files.append(p)
+    if not files:
+        raise DeepcutsError("no audio files found in inputs")
+
+    pipe = Pipeline(cfg, force, err)
+    table = Table(
+        title=f"batch catalogue run ({len(files)} track(s))", show_edge=False, header_style="bold"
+    )
+    for col in ("track", "status", "detail"):
+        table.add_column(col)
+
+    ready_n = review_n = fail_n = 0
+    for idx, f in enumerate(files, 1):
+        err.print(f"[dim]({idx}/{len(files)})[/] [bold]{f.name}[/]")
+        try:
+            res = pipe.make(str(f))
+            aln = res.song.load_alignment()
+            ok, blocking = ready_for_publish(aln.lines)
+            if ok:
+                ready_n += 1
+                table.add_row(res.song.name, "[green]READY[/]", f"{len(aln.lines)} lines clean")
+            else:
+                review_n += 1
+                summary = ", ".join(f"L{x.line_idx + 1}:{x.code}" for x in blocking[:4])
+                table.add_row(res.song.name, "[yellow]QUARANTINE[/]", summary)
+        except Exception as exc:
+            fail_n += 1
+            table.add_row(f.name, "[red]ERROR[/]", escape(str(exc))[:80])
+
+    out.print()
+    out.print(table)
+    out.print(
+        f"[green]{ready_n} ready[/], [yellow]{review_n} quarantined for review[/], [red]{fail_n} failed[/]"
+    )
+
+
 @app.command("ls")
 def list_songs(config: ConfigOpt = None) -> None:
     """List songs in your library."""
@@ -551,6 +669,20 @@ def doctor(config: ConfigOpt = None) -> None:
         elif not token:
             detail += " (run: uv run modal token new)"
         rows.append(("modal", has_modal and token, detail))
+    if cfg.compute == "worker":
+        from deepcuts.remote.http_worker import ping_worker
+
+        try:
+            info = ping_worker(cfg)
+            rows.append(
+                (
+                    "worker",
+                    True,
+                    f"{cfg.worker.url} -> {info.get('gpu')} ({info.get('vram_gb')} GB)",
+                )
+            )
+        except DeepcutsError as exc:
+            rows.append(("worker", False, str(exc)))
     rows.append(("library", True, str(cfg.library_path)))
     table = Table(show_edge=False, show_header=False)
     for name, ok, detail in rows:

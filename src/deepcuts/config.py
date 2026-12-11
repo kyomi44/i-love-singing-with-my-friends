@@ -57,6 +57,14 @@ class MvsepConfig(BaseModel):
     timeout_minutes: float = 30.0
 
 
+class WorkerConfig(BaseModel):
+    """Self-hosted LAN/Tailscale GPU worker (e.g. spare RTX 2080 PC running `deepcuts worker`)."""
+
+    url: str = "http://127.0.0.1:8787"
+    token_env: str = "DEEPCUTS_WORKER_TOKEN"
+    timeout: float = 1200.0
+
+
 class ModalConfig(BaseModel):
     """Serverless GPU on modal.com for separation + alignment (compute = "modal")."""
 
@@ -190,9 +198,10 @@ class RenderConfig(BaseModel):
 class Config(BaseModel):
     library: Path = Path("~/deepcuts")
     language: str = "eng"
-    compute: Literal["local", "modal"] = "local"
-    """Where the GPU stages (separation, alignment) run. "modal" = serverless GPU on modal.com."""
+    compute: Literal["local", "modal", "worker"] = "local"
+    """Where GPU stages (separation, alignment) run: 'local', 'modal' (cloud), or 'worker' (LAN GPU)."""
     modal: ModalConfig = Field(default_factory=ModalConfig)
+    worker: WorkerConfig = Field(default_factory=WorkerConfig)
     separation: SeparationConfig = Field(default_factory=SeparationConfig)
     mvsep: MvsepConfig = Field(default_factory=MvsepConfig)
     lyrics: LyricsConfig = Field(default_factory=LyricsConfig)

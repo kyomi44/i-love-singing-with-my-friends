@@ -3,7 +3,12 @@
 
 library = "~/deepcuts"   # one folder per song lives here
 language = "eng"         # ISO 639-3 default for new songs (per-song: edit meta.json)
-compute = "local"        # where separation + alignment run: "local" or "modal" (serverless GPU)
+compute = "local"        # where separation + alignment run: "local", "worker" (LAN GPU), or "modal"
+
+[worker]
+url = "http://127.0.0.1:8787"   # point at your spare RTX 2080 PC running `deepcuts worker`
+token_env = "DEEPCUTS_WORKER_TOKEN"
+timeout = 1200.0
 
 [modal]
 gpu = ["L4", "A10G", "T4"]   # first free one wins; ~$0.80 / $1.10 / $0.59 per hour, per second

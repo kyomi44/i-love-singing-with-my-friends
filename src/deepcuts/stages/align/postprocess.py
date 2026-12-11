@@ -77,9 +77,30 @@ def fill_missing(lines: list[Line]) -> list[Line]:
 
 
 def clamp_long_words(lines: list[Line], max_dur: float) -> list[Line]:
-    """A line's first word tends to swallow leading silence; later words swallow trailing."""
+    """A line's first word tends to swallow leading silence; later words swallow trailing.
+
+    Also caps line-initial short words (<=2 syllables) when followed by another word on the same
+    line so a 1-letter word like "I" or "Oh" can never stretch backward across a 4-5s instrumental
+    break (e.g. The Dare - Girls L26/L27).
+    """
     lines = _copy(lines)
     for line in lines:
+        timed_idx = [k for k, w in enumerate(line.words) if w.timed]
+        if len(timed_idx) >= 2:
+            k0 = timed_idx[0]
+            w0 = line.words[k0]
+            alpha = "".join(ch for ch in w0.text.lower() if ch.isalpha())
+            # Low-confidence short line-initial word (<=4 chars, conf < 0.35) stretched across an
+            # instrumental gap (e.g. The Dare - Girls L26 c=0.095, L27 c=0.198): cap to <=1.2s.
+            if (
+                w0.confidence is not None
+                and w0.confidence < 0.35
+                and len(alpha) <= 4
+                and "-" not in w0.text
+                and (w0.end - w0.start) > 1.35  # type: ignore[operator]
+            ):
+                cap = 0.85 if len(alpha) <= 2 else 1.20
+                w0.start = w0.end - cap  # type: ignore[operator]
         for k, w in enumerate(line.words):
             if w.timed and w.end - w.start > max_dur:  # type: ignore[operator]
                 if k == 0:
@@ -90,17 +111,54 @@ def clamp_long_words(lines: list[Line], max_dur: float) -> list[Line]:
 
 
 def enforce_monotonic(lines: list[Line], min_dur: float) -> list[Line]:
+    """Enforce strict monotonicity AND guarantee every timed word has duration >= min_dur.
+
+    First pass pushes starts forward by `step = max(0.04, min_dur)`. Second pass clamps `a.end`
+    at `b.start`, which previously could crush `a` down to 10ms when `b.start` sat only 10ms ahead;
+    now if `b.start - a.start < step`, we borrow gently backward into available slack or push
+    subsequent starts forward so zero words ever end up < `step` (`jagged_word` eliminated).
+    """
     lines = _copy(lines)
     flat = [w for w in _flat(lines) if w.timed]
-    step = max(0.01, min_dur)
-    prev_start = float("-inf")
+    if not flat:
+        return lines
+    step = max(0.04, min_dur)
+
+    # Pass 1: forward start spacing by at least `step`.
+    prev_start = -1e9
     for w in flat:
-        w.start = max(w.start, prev_start + step)  # type: ignore[type-var]
-        w.end = max(w.end, w.start + step)  # type: ignore[type-var, operator]
-        prev_start = w.start
-    for a, b in zip(flat, flat[1:], strict=False):
+        if prev_start > -1e8 and w.start < prev_start + step:  # type: ignore[operator]
+            w.start = prev_start + step
+        if w.end < w.start + step:  # type: ignore[operator]
+            w.end = w.start + step  # type: ignore[operator]
+        prev_start = float(w.start)  # type: ignore[arg-type]
+
+    # Pass 2: non-overlapping ends, preserving >= step duration.
+    for idx in range(len(flat) - 1):
+        a, b = flat[idx], flat[idx + 1]
         if a.end > b.start:  # type: ignore[operator]
-            a.end = max(a.start + step, b.start)  # type: ignore[operator, type-var]
+            if b.start - a.start >= step - 1e-9:  # type: ignore[operator]
+                a.end = b.start
+            else:
+                prev_lim = float(flat[idx - 1].end) if idx > 0 else 0.0  # type: ignore[arg-type]
+                pulled_start = max(prev_lim, float(b.start) - step)  # type: ignore[arg-type]
+                a.start = pulled_start
+                a.end = pulled_start + step
+                if b.start < a.end:  # type: ignore[operator]
+                    shift = float(a.end) - float(b.start)  # type: ignore[arg-type]
+                    b.start = float(a.end)
+                    b.end = max(float(b.end), float(b.start) + step + shift * 0.0)  # type: ignore[arg-type]
+
+    # Final safety sweep: strictly monotonic and >= step everywhere.
+    cursor = 0.0
+    for idx, w in enumerate(flat):
+        if idx > 0 and w.start < cursor:  # type: ignore[operator]
+            w.start = cursor
+        if w.end < w.start + step - 1e-9:  # type: ignore[operator]
+            w.end = float(w.start) + step  # type: ignore[arg-type]
+        if idx + 1 < len(flat) and flat[idx + 1].start < w.end:  # type: ignore[operator]
+            flat[idx + 1].start = w.end
+        cursor = float(w.end)  # type: ignore[arg-type]
     return lines
 
 

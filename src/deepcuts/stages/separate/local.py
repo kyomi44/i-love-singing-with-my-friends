@@ -50,5 +50,21 @@ class LocalBackend:
         t1 = time.monotonic()
         outputs = sep.separate(str(src), names) if names else sep.separate(str(src))
         log.info("%s: load %.1fs, separate %.1fs", model, t1 - t0, time.monotonic() - t1)
+        del sep
+        _free_vram()
         paths = [Path(p) if Path(p).is_absolute() else out_dir / p for p in outputs]
         return [p for p in paths if p.exists()]
+
+
+def _free_vram() -> None:
+    """Release cached PyTorch VRAM between RoFormer models so 8GB GPUs (RTX 2080) never OOM."""
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
