@@ -10,6 +10,7 @@ Uses pure `httpx` + `ffmpeg` (zero extra Python dependencies) and reads `$GEMINI
 from __future__ import annotations
 
 import base64
+import difflib
 import logging
 import os
 import re
@@ -69,6 +70,173 @@ def _clean_response_text(raw: str) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+LRC_PREFIX_RE = re.compile(r"^((?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\])+)\s*(.*)$")
+
+
+def phonetic_key(text: str) -> str:
+    """Compact English consonant-skeleton phonetic key (zero external deps).
+
+    Maps near-homophones ("I'll" / "All", "I'm" / "am", "know" / "no", "there" / "their",
+    "your" / "you're", "fun" / "funs") to identical or near-identical keys while keeping
+    distinct content words ("meat" / "sheet", "night" / "light", "wallet" / "bottle") apart.
+    """
+    s = re.sub(r"[^a-z\s]", "", text.lower()).strip()
+    if not s:
+        return ""
+    out: list[str] = []
+    for w in s.split():
+        w = re.sub(r"^kn", "n", w)
+        w = re.sub(r"^wr", "r", w)
+        w = re.sub(r"^wh", "w", w)
+        w = re.sub(r"ph", "f", w)
+        w = re.sub(r"gh", "", w)
+        w = re.sub(r"ck", "k", w)
+        w = re.sub(r"qu", "kw", w)
+        w = re.sub(r"sh|ch|tch", "X", w)
+        w = re.sub(r"th", "T", w)
+        w = re.sub(r"ng", "N", w)
+        w = re.sub(r"c(?=[eiy])", "s", w)
+        w = re.sub(r"c", "k", w)
+        w = re.sub(r"x", "ks", w)
+        w = re.sub(r"z", "s", w)
+        w = re.sub(r"([aeiouy])[wh]+$", r"\1", w)
+        lead_v = "V" if (w and w[0] in "aeiouy") else ""
+        cons = re.sub(r"[aeiouy]+", "", w)
+        cons = re.sub(r"(.)\1+", r"\1", cons)
+        out.append(lead_v + cons)
+    return "".join(out)
+
+
+def phonetic_similarity(a: str, b: str) -> float:
+    """Return phonetic similarity in [0, 1] between two short word spans."""
+    ka, kb = phonetic_key(a), phonetic_key(b)
+    if not ka or not kb:
+        return 0.0
+    if ka == kb:
+        return 1.0
+    base = difflib.SequenceMatcher(None, ka, kb).ratio()
+
+    def _coarse(k: str) -> str:
+        k = k.translate(str.maketrans("dtbpvf", "TTPPFF"))
+        k = re.sub(r"[lnrN]", "L", k)
+        return re.sub(r"(.)\1+", r"\1", k)
+
+    c_ratio = difflib.SequenceMatcher(None, _coarse(ka), _coarse(kb)).ratio()
+    score = 0.70 * base + 0.30 * c_ratio
+    if ka[0] != kb[0] and ka[0] != "V" and kb[0] != "V":
+        score *= 0.80
+    return score
+
+
+def _strip_lrc_prefix(line: str) -> tuple[str, str]:
+    m = LRC_PREFIX_RE.match(line.strip())
+    if m:
+        return m.group(1), m.group(2).strip()
+    return "", line.strip()
+
+
+def _norm_tok(tok: str) -> str:
+    return re.sub(r"[^a-z0-9']", "", tok.lower())
+
+
+def _is_formatting_cleanup(o_span: list[str], v_span: list[str]) -> bool:
+    """True when the replacement is purely spelling/punctuation cleanup (e.g. 'Con-trol my self'
+    -> 'Control myself', '&' -> 'And'). Keep the cleaner verified form in those cases.
+    """
+    o_flat = re.sub(r"[^a-z0-9]", "", "".join(o_span).lower())
+    v_flat = re.sub(r"[^a-z0-9]", "", "".join(v_span).lower())
+    if o_flat and o_flat == v_flat:
+        return True
+    return " ".join(o_span).strip() == "&" and " ".join(v_span).strip().lower() == "and"
+
+
+def _reconcile_line(
+    official_body: str,
+    verified_body: str,
+    *,
+    phonetic_threshold: float = 0.65,
+) -> str:
+    o_words = official_body.split()
+    v_words = verified_body.split()
+    if not o_words or not v_words:
+        return verified_body
+    o_norm = [_norm_tok(w) for w in o_words]
+    v_norm = [_norm_tok(w) for w in v_words]
+    sm = difflib.SequenceMatcher(None, o_norm, v_norm)
+    rebuilt: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            rebuilt.extend(v_words[j1:j2])
+        elif tag == "insert":
+            # Heard words that do not exist in official -> trust transcription fully
+            rebuilt.extend(v_words[j1:j2])
+        elif tag == "delete":
+            # Phantom words/echoes omitted by audio verification -> trust deletion
+            continue
+        elif tag == "replace":
+            o_span = o_words[i1:i2]
+            v_span = v_words[j1:j2]
+            if _is_formatting_cleanup(o_span, v_span):
+                rebuilt.extend(v_span)
+            elif phonetic_similarity(" ".join(o_span), " ".join(v_span)) >= phonetic_threshold:
+                # Phonetically similar slip (e.g. "I'll" -> "All", "fun" -> "funs") -> trust official
+                rebuilt.extend(o_span)
+            else:
+                # Distinct word actually sung differently -> trust transcription
+                rebuilt.extend(v_span)
+    return " ".join(rebuilt)
+
+
+def reconcile_verified_with_official(
+    verified_text: str,
+    official_text: str,
+    *,
+    line_match_threshold: float = 0.50,
+    phonetic_threshold: float = 0.65,
+) -> str:
+    """Reconcile audio-verified lyrics against the official/draft lyric sheet.
+
+    - Phonetically similar substitutions on matched lines revert to official wording
+      (prevents ASR reverb/homophone slips like "I'll bite my tongue" -> "All bite my tongue").
+    - Inserted words, added verses/outros, deleted phantom echoes, and genuinely distinct
+      live variations trust the audio transcription fully.
+    """
+    o_bodies = [body for ln in official_text.splitlines() if (body := _strip_lrc_prefix(ln)[1])]
+    if not o_bodies:
+        return verified_text
+
+    o_norm_lines = [[_norm_tok(w) for w in b.split()] for b in o_bodies]
+    out_lines: list[str] = []
+    for raw_ln in verified_text.splitlines():
+        if not raw_ln.strip():
+            out_lines.append("")
+            continue
+        prefix, v_body = _strip_lrc_prefix(raw_ln)
+        if not v_body:
+            out_lines.append(raw_ln)
+            continue
+        v_norm = [_norm_tok(w) for w in v_body.split()]
+        best_idx = -1
+        best_score = 0.0
+        for idx, o_norm in enumerate(o_norm_lines):
+            if not o_norm:
+                continue
+            tok_sim = difflib.SequenceMatcher(None, o_norm, v_norm).ratio()
+            ph_sim = phonetic_similarity(o_bodies[idx], v_body)
+            score = max(tok_sim, 0.5 * tok_sim + 0.5 * ph_sim)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        if best_idx >= 0 and best_score >= line_match_threshold:
+            v_body = _reconcile_line(
+                o_bodies[best_idx],
+                v_body,
+                phonetic_threshold=phonetic_threshold,
+            )
+        out_lines.append(f"{prefix} {v_body}".strip() if prefix else v_body)
+    return "\n".join(out_lines).strip() + "\n"
+
+
 def _build_prompt(
     mode: Literal["verify", "transcribe"],
     meta: SongMeta,
@@ -87,7 +255,11 @@ def _build_prompt(
         "4. Omit phantom parenthetical echoes ONLY when that time span is genuinely silent in this vocal stem.\n"
         "5. Keep audible rhythmic vocalizations and hums ('Ohh, ohh', 'mah-mah-mah-mah', 'hm, hm', 'la-la') "
         "when the singer actually vocalizes them in the stem — never delete real sung outro vocalizations.\n"
-        "6. Keep timestamps monotonically increasing and aligned to when each sung line begins."
+        "6. Keep timestamps monotonically increasing and aligned to when each sung line begins.\n"
+        "7. Ambiguity tie-breaker: when a word or phrase in the draft lyric sheet sounds phonetically "
+        "plausible/similar to what is sung in a reverbed or dense mix (e.g. 'I'll' vs 'All', 'fun' vs 'funs', "
+        "'I love' vs 'In a', 'Long for me' vs 'Want from me'), ALWAYS preserve the draft wording. Only "
+        "replace a draft word when the singer clearly sings a genuinely different word."
     )
     if mode == "verify" and draft_lyrics:
         return (
@@ -163,5 +335,7 @@ def transcribe_or_verify_lyrics(
     cleaned = _clean_response_text(raw_text)
     if not cleaned.strip():
         raise DeepcutsError("Gemini returned empty lyrics")
+    if mode == "verify" and draft_lyrics:
+        cleaned = reconcile_verified_with_official(cleaned, draft_lyrics)
     kind = "lrc" if is_lrc(cleaned) else "txt"
     return cleaned, kind, f"gemini:{mode}:{model}"

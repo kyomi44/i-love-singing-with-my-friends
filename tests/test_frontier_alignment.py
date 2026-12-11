@@ -417,3 +417,51 @@ def test_orphan_lead_word_detected_and_repaired():
     repaired = repair_pileups(lines, active, [67.45, 67.72], fs, duration=70.0)
     assert repaired == 1
     assert lines[1].words[0].start >= 67.20
+
+
+def test_phonetic_reconciliation_prefers_official_on_homophones_and_trusts_new_words():
+    from deepcuts.stages.lyrics.gemini import reconcile_verified_with_official
+
+    official = "\n".join(
+        [
+            "[00:28.18] If let you in",
+            "[00:54.70] I'll bite my tongue",
+            "[01:01.10] Con-trol my self",
+            "[01:04.20] & Return to one",
+            "[01:12.00] Girls that's mean just for fun",
+            "[01:23.80] Table by the door (table by the door)",
+            "[01:28.00] Wallet on the ground",
+            "[02:34.00] A piece of meat",
+        ]
+    )
+    verified = "\n".join(
+        [
+            "[00:28.18] If I let you in",
+            "[00:54.70] All bite my tongue",
+            "[01:01.10] Control myself",
+            "[01:04.20] And return to one",
+            "[01:12.00] Girls that's mean just for funs",
+            "[01:23.80] Table by the door",
+            "[01:28.00] Bottle on the ground",
+            "[02:34.00] A piece of meat, yeah",
+            "[02:42.00] Brand new outro line sung aloud",
+        ]
+    )
+    out = reconcile_verified_with_official(verified, official).splitlines()
+    # Inserted word not in official -> trust transcription
+    assert out[0] == "[00:28.18] If I let you in"
+    # Phonetically identical slip ("I'll" vs "All") -> trust official
+    assert out[1] == "[00:54.70] I'll bite my tongue"
+    # Formatting / spelling cleanup -> keep cleaner verified form
+    assert out[2] == "[01:01.10] Control myself"
+    assert out[3] == "[01:04.20] And return to one"
+    # Phonetically near-identical slip ("fun" vs "funs") -> trust official
+    assert out[4] == "[01:12.00] Girls that's mean just for fun"
+    # Deleted phantom echo -> trust transcription
+    assert out[5] == "[01:23.80] Table by the door"
+    # Genuinely different word ("Wallet" vs "Bottle") -> trust transcription
+    assert out[6] == "[01:28.00] Bottle on the ground"
+    # Added post-line ad-lib ("yeah") -> trust transcription
+    assert out[7] == "[02:34.00] A piece of meat, yeah"
+    # Entirely new outro line not in official -> trust transcription
+    assert out[8] == "[02:42.00] Brand new outro line sung aloud"
