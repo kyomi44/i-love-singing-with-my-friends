@@ -216,11 +216,16 @@ def reconcile_verified_with_official(
             out_lines.append(raw_ln)
             continue
         v_norm = [_norm_tok(w) for w in v_body.split()]
+        v_flat = re.sub(r"[^a-z0-9]", "", v_body.lower())
         best_idx = -1
         best_score = 0.0
         for idx, o_norm in enumerate(o_norm_lines):
             if not o_norm:
                 continue
+            o_flat = re.sub(r"[^a-z0-9]", "", o_bodies[idx].lower())
+            if v_flat and o_flat == v_flat:
+                best_score, best_idx = 1.0, idx
+                break
             tok_sim = difflib.SequenceMatcher(None, o_norm, v_norm).ratio()
             ph_sim = phonetic_similarity(o_bodies[idx], v_body)
             score = max(tok_sim, 0.5 * tok_sim + 0.5 * ph_sim)
