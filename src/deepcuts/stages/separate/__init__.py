@@ -95,14 +95,32 @@ def make_karaoke(stems_dir: Path, instrumental: Path, backing: Path | None, cfg:
 
 def run_separation(song: SongDir, cfg: Config) -> StemSet:
     sc = cfg.separation
-    if cfg.compute == "modal" and sc.backend == "local":
-        from deepcuts.remote.client import separate as separate_remote
+    if sc.backend == "local" and cfg.compute in ("modal", "worker", "gcp", "auto"):
+        from deepcuts.remote.http_worker import run_compute_chain
+        from deepcuts.remote.http_worker import separate as separate_http
 
-        return separate_remote(song, cfg)
-    if cfg.compute == "worker" and sc.backend == "local":
-        from deepcuts.remote.http_worker import separate as separate_worker
+        def _run_modal() -> StemSet:
+            from deepcuts.remote.client import separate as separate_remote
 
-        return separate_worker(song, cfg)
+            return separate_remote(song, cfg)
+
+        def _run_local() -> StemSet:
+            return _run_local_separation(song, cfg)
+
+        return run_compute_chain(
+            cfg,
+            {
+                "modal": _run_modal,
+                "worker": lambda: separate_http(song, cfg, target="worker"),
+                "gcp": lambda: separate_http(song, cfg, target="gcp"),
+                "local": _run_local,
+            },
+        )
+    return _run_local_separation(song, cfg)
+
+
+def _run_local_separation(song: SongDir, cfg: Config) -> StemSet:
+    sc = cfg.separation
     backend = get_backend(cfg)
     stems = song.stems_dir
     raw = stems / "_raw"

@@ -1,0 +1,28 @@
+# Scale-to-zero Cloud Run GPU worker for deepcuts (NVIDIA L4 24GB).
+# Runs the exact same `deepcuts worker` HTTP protocol used by local RTX 2080 workers,
+# paid out of personal Google Cloud credits when local/Modal capacity is exhausted.
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    UV_SYSTEM_PYTHON=1 \
+    HF_HOME=/models/hf \
+    TORCH_HOME=/models/torch \
+    DEEPCUTS_MODEL_DIR=/models/audio-separator \
+    PORT=8787
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg git build-essential ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+
+# Install full CUDA separation + Qwen3/CTC alignment extras into the system venv.
+RUN uv sync --frozen --extra separate --extra align --extra align-qwen
+
+EXPOSE 8787
+
+CMD ["sh", "-c", "exec .venv/bin/deepcuts worker --host 0.0.0.0 --port ${PORT:-8787}"]

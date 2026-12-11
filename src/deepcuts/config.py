@@ -198,10 +198,18 @@ class RenderConfig(BaseModel):
 class Config(BaseModel):
     library: Path = Path("~/deepcuts")
     language: str = "eng"
-    compute: Literal["local", "modal", "worker"] = "local"
-    """Where GPU stages (separation, alignment) run: 'local', 'modal' (cloud), or 'worker' (LAN GPU)."""
+    compute: Literal["local", "modal", "worker", "gcp", "auto"] = "local"
+    """Where GPU stages run: 'local', 'modal', 'worker' (LAN/Tailscale GPU), 'gcp' (Cloud Run L4),
+    or 'auto' (tries `compute_order` in sequence with automatic failover)."""
+    compute_order: list[Literal["worker", "modal", "gcp", "local"]] = Field(
+        default_factory=lambda: ["worker", "modal", "gcp"]
+    )
+    """Failover order when `compute = "auto"` (e.g. free RTX 2080 -> Modal -> GCP credits)."""
     modal: ModalConfig = Field(default_factory=ModalConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    gcp: WorkerConfig = Field(
+        default_factory=lambda: WorkerConfig(url="", token_env="DEEPCUTS_GCP_TOKEN", timeout=900.0)
+    )
     separation: SeparationConfig = Field(default_factory=SeparationConfig)
     mvsep: MvsepConfig = Field(default_factory=MvsepConfig)
     lyrics: LyricsConfig = Field(default_factory=LyricsConfig)

@@ -53,23 +53,41 @@ def alignment_stem(stems: StemSet, cfg: AlignConfig) -> Path:
 
 def run_alignment(meta: SongMeta, lyrics: Lyrics, stems: StemSet, cfg: Config) -> Alignment:
     stem = alignment_stem(stems, cfg.align)
-    if cfg.compute == "modal":
-        from deepcuts.remote.client import RemoteAligner
-
-        aligner: Aligner = RemoteAligner(cfg)
-    elif cfg.compute == "worker":
-        from deepcuts.remote.http_worker import HttpWorkerAligner
-
-        aligner = HttpWorkerAligner(cfg)
-    else:
-        aligner = get_aligner(cfg.align, resolve_device(cfg.align.device))
     strategy = cfg.align.strategy
     if strategy not in ("global", "islands") and not lyrics.synced:
         strategy = "global"
-    lines, offset = aligner.align(stem, lyrics.lines, meta.language, strategy)
+
+    def _run_with(target: str) -> tuple[list[Line], float | None, str]:
+        if target == "modal":
+            from deepcuts.remote.client import RemoteAligner
+
+            al: Aligner = RemoteAligner(cfg)
+        elif target in ("worker", "gcp"):
+            from deepcuts.remote.http_worker import HttpWorkerAligner
+
+            al = HttpWorkerAligner(cfg, target=target)
+        else:
+            al = get_aligner(cfg.align, resolve_device(cfg.align.device))
+        res_lines, res_off = al.align(stem, lyrics.lines, meta.language, strategy)
+        return res_lines, res_off, al.name
+
+    if cfg.compute in ("modal", "worker", "gcp", "auto"):
+        from deepcuts.remote.http_worker import run_compute_chain
+
+        lines, offset, aligner_name = run_compute_chain(
+            cfg,
+            {
+                "modal": lambda: _run_with("modal"),
+                "worker": lambda: _run_with("worker"),
+                "gcp": lambda: _run_with("gcp"),
+                "local": lambda: _run_with("local"),
+            },
+        )
+    else:
+        lines, offset, aligner_name = _run_with("local")
     return Alignment(
         lines=finalize(lines, cfg.align),
-        aligner=aligner.name,
+        aligner=aligner_name,
         stem=stem.name,
         strategy=strategy,
         lrc_offset=None if offset is None else round(offset, 3),

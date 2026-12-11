@@ -189,3 +189,26 @@ def test_http_worker_roundtrip_health_separate_align_and_auth(song, monkeypatch)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_compute_auto_fails_over_from_worker_to_modal_to_gcp(monkeypatch):
+    from deepcuts.remote.http_worker import run_compute_chain
+
+    calls: list[str] = []
+
+    def fail_worker():
+        calls.append("worker")
+        raise RuntimeError("RTX 2080 offline")
+
+    def fail_modal():
+        calls.append("modal")
+        raise RuntimeError("Modal quota exceeded")
+
+    def ok_gcp():
+        calls.append("gcp")
+        return "gcp-l4-ok"
+
+    cfg = Config.model_validate({"compute": "auto", "compute_order": ["worker", "modal", "gcp"]})
+    out = run_compute_chain(cfg, {"worker": fail_worker, "modal": fail_modal, "gcp": ok_gcp})
+    assert out == "gcp-l4-ok"
+    assert calls == ["worker", "modal", "gcp"]

@@ -112,6 +112,8 @@ class LocalGpuEngine:
         c = Config.model_validate(payload["cfg"])
         c.compute = "local"
         c.separation.backend = "local"
+        if os.environ.get("DEEPCUTS_MODEL_DIR"):
+            c.separation.model_dir = Path(os.environ["DEEPCUTS_MODEL_DIR"])
         t0 = time.monotonic()
         with _captured_logs() as notes, tempfile.TemporaryDirectory() as td:
             song = SongDir(Path(td) / "song").create()
@@ -228,62 +230,103 @@ def make_worker_server(
     return HTTPServer((host, port), Handler)
 
 
-# ---- Client side (`compute = "worker"`) ------------------------------------------------
+# ---- Client side (`compute = "worker"` or `compute = "gcp"`) ---------------------------
 
 
-def _worker_headers(cfg: Config) -> dict[str, str]:
-    tok = os.environ.get(cfg.worker.token_env, "").strip()
+def _worker_cfg(cfg: Config, target: str = "worker"):
+    return cfg.gcp if target == "gcp" else cfg.worker
+
+
+def _worker_headers(cfg: Config, target: str = "worker") -> dict[str, str]:
+    wc = _worker_cfg(cfg, target)
+    tok = os.environ.get(wc.token_env, "").strip()
     return {"Authorization": f"Bearer {tok}"} if tok else {}
 
 
-def _worker_url(cfg: Config) -> str:
-    url = (os.environ.get("DEEPCUTS_WORKER_URL") or cfg.worker.url or "").strip().rstrip("/")
+def _worker_url(cfg: Config, target: str = "worker") -> str:
+    env_key = "DEEPCUTS_GCP_URL" if target == "gcp" else "DEEPCUTS_WORKER_URL"
+    wc = _worker_cfg(cfg, target)
+    url = (os.environ.get(env_key) or wc.url or "").strip().rstrip("/")
     if not url:
+        hint = (
+            "https://deepcuts-gpu-worker-xxxx.a.run.app"
+            if target == "gcp"
+            else "http://rtx2080.local:8787"
+        )
         raise DeepcutsError(
-            "compute='worker' requires `worker.url` in deepcuts.toml (or $DEEPCUTS_WORKER_URL), "
-            "e.g. http://rtx2080.local:8787"
+            f"compute={target!r} requires `{target}.url` in deepcuts.toml (or ${env_key}), "
+            f"e.g. {hint}"
         )
     return url
 
 
-def ping_worker(cfg: Config) -> dict:
-    base = _worker_url(cfg)
+def ping_worker(cfg: Config, target: str = "worker") -> dict:
+    base = _worker_url(cfg, target)
     try:
-        r = httpx.get(f"{base}/health", headers=_worker_headers(cfg), timeout=5.0)
+        r = httpx.get(f"{base}/health", headers=_worker_headers(cfg, target), timeout=5.0)
         r.raise_for_status()
         return r.json()
     except Exception as exc:
-        raise DeepcutsError(f"GPU worker at {base} unreachable: {exc}") from exc
+        raise DeepcutsError(f"GPU worker ({target}) at {base} unreachable: {exc}") from exc
 
 
-def separate(song: SongDir, cfg: Config) -> StemSet:
-    """Run stem separation on the self-hosted LAN/Tailscale GPU worker."""
+def run_compute_chain(cfg: Config, runners: dict[str, object]):
+    """Execute a GPU stage across `cfg.compute` or `cfg.compute_order` when `compute == 'auto'`.
+
+    Skips unconfigured/unreachable backends and falls back automatically (e.g. local RTX 2080 ->
+    Modal -> GCP Cloud Run L4 credits).
+    """
+    order = list(cfg.compute_order) if cfg.compute == "auto" else [cfg.compute]
+    errors: list[str] = []
+    for target in order:
+        fn = runners.get(target)
+        if fn is None:
+            continue
+        try:
+            return fn()  # type: ignore[operator]
+        except Exception as exc:
+            errors.append(f"{target}: {exc}")
+            if len(order) > 1:
+                log.warning(
+                    "compute backend '%s' unavailable (%s); trying next fallback", target, exc
+                )
+            else:
+                raise
+    raise DeepcutsError("all compute backends failed: " + " | ".join(errors))
+
+
+def separate(song: SongDir, cfg: Config, *, target: str = "worker") -> StemSet:
+    """Run stem separation on an HTTP GPU worker (`worker` LAN/Tailscale or `gcp` Cloud Run L4)."""
     from deepcuts.stages.separate import make_karaoke
 
-    base = _worker_url(cfg)
+    base = _worker_url(cfg, target)
+    wc = _worker_cfg(cfg, target)
     upload = flac_bytes(song.audio)
     t0 = time.monotonic()
     try:
         resp = httpx.post(
             f"{base}/separate",
-            headers=_worker_headers(cfg),
+            headers=_worker_headers(cfg, target),
             json={
                 "audio_b64": base64.b64encode(upload).decode("ascii"),
                 "cfg": cfg.model_dump(mode="json"),
             },
-            timeout=cfg.worker.timeout,
+            timeout=wc.timeout,
         )
     except Exception as exc:
-        raise DeepcutsError(f"GPU worker /separate failed at {base}: {exc}") from exc
+        raise DeepcutsError(f"GPU worker ({target}) /separate failed at {base}: {exc}") from exc
     if resp.status_code != 200:
         detail = resp.json().get("error", resp.text) if resp.content else f"HTTP {resp.status_code}"
-        raise DeepcutsError(f"GPU worker /separate error: {detail}")
+        raise DeepcutsError(f"GPU worker ({target}) /separate error: {detail}")
     res = resp.json()
     log.info(
-        "worker separate: %.1fs round trip (%.1f MB up)", time.monotonic() - t0, len(upload) / 1e6
+        "%s separate: %.1fs round trip (%.1f MB up)",
+        target,
+        time.monotonic() - t0,
+        len(upload) / 1e6,
     )
     for note in res.get("log", []):
-        log.debug("worker: %s", note)
+        log.debug("%s: %s", target, note)
 
     stems_dir = song.stems_dir
     stems_dir.mkdir(parents=True, exist_ok=True)
@@ -292,7 +335,7 @@ def separate(song: SongDir, cfg: Config) -> StemSet:
         for name, b64 in res["stems"].items()
     }
     if "vocals" not in paths or "instrumental" not in paths:
-        raise DeepcutsError(f"worker separation returned {sorted(paths)}")
+        raise DeepcutsError(f"{target} separation returned {sorted(paths)}")
     karaoke = make_karaoke(stems_dir, paths["instrumental"], paths.get("backing"), cfg)
     return StemSet(
         vocals=paths["vocals"],
@@ -300,27 +343,29 @@ def separate(song: SongDir, cfg: Config) -> StemSet:
         karaoke=karaoke,
         lead=paths.get("lead"),
         backing=paths.get("backing"),
-        backend="worker",
+        backend=target,
         models=list(res["models"]),
     )
 
 
 class HttpWorkerAligner:
-    """Aligner protocol executed over HTTP on the self-hosted LAN/Tailscale GPU worker."""
+    """Aligner protocol executed over HTTP on a self-hosted LAN/Tailscale or GCP Cloud Run worker."""
 
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, cfg: Config, *, target: str = "worker") -> None:
         self.cfg = cfg
+        self.target = target
         self.name = cfg.align.aligner
 
     def align(
         self, audio_path: Path, lines: list[Line], language: str, strategy: str
     ) -> tuple[list[Line], float | None]:
-        base = _worker_url(self.cfg)
+        base = _worker_url(self.cfg, self.target)
+        wc = _worker_cfg(self.cfg, self.target)
         upload = flac_bytes(audio_path)
         try:
             resp = httpx.post(
                 f"{base}/align",
-                headers=_worker_headers(self.cfg),
+                headers=_worker_headers(self.cfg, self.target),
                 json={
                     "stem_b64": base64.b64encode(upload).decode("ascii"),
                     "lines": [line.model_dump(mode="json") for line in lines],
@@ -328,16 +373,18 @@ class HttpWorkerAligner:
                     "strategy": strategy,
                     "align_cfg": self.cfg.align.model_dump(mode="json"),
                 },
-                timeout=self.cfg.worker.timeout,
+                timeout=wc.timeout,
             )
         except Exception as exc:
-            raise DeepcutsError(f"GPU worker /align failed at {base}: {exc}") from exc
+            raise DeepcutsError(
+                f"GPU worker ({self.target}) /align failed at {base}: {exc}"
+            ) from exc
         if resp.status_code != 200:
             detail = (
                 resp.json().get("error", resp.text) if resp.content else f"HTTP {resp.status_code}"
             )
-            raise DeepcutsError(f"GPU worker /align error: {detail}")
+            raise DeepcutsError(f"GPU worker ({self.target}) /align error: {detail}")
         res = resp.json()
         for note in res.get("log", []):
-            log.debug("worker: %s", note)
+            log.debug("%s: %s", self.target, note)
         return [Line.model_validate(x) for x in res["lines"]], res["offset"]
