@@ -26,7 +26,11 @@ from deepcuts.stages.align.coarse import (
     transcribe_islands,
 )
 from deepcuts.stages.align.islands import Island, detect_islands, extract_vocal_features
-from deepcuts.stages.align.matching import match_words, normalize_melisma_word
+from deepcuts.stages.align.matching import (
+    expand_rhythmic_word,
+    is_nonlexical_word,
+    match_words,
+)
 from deepcuts.stages.align.polish import (
     calibrate_confidence,
     close_legato_gaps,
@@ -87,19 +91,34 @@ def map_qwen_tokens(
     if not targets or not items:
         return
 
+    # Expand multi-beat rhythmic hyphenations (`mah-mah-mah-mah` -> 4 virtual proxies) so the
+    # parent word spans all N rhythmic attacks rather than collapsing to 1 syllable.
+    proxy_words: list[Word] = []
+    proxy_groups: list[tuple[Word, list[Word]]] = []
+    for w in targets:
+        parts = expand_rhythmic_word(w.text)
+        proxies = [Word(text=p) for p in parts]
+        proxy_words.extend(proxies)
+        proxy_groups.append((w, proxies))
+
     # Fast path: word-level alignment via SequenceMatcher.
     got_texts = [t for t, _, _ in items]
-    mapping = match_words([w.text for w in targets], got_texts)
+    mapping = match_words([pw.text for pw in proxy_words], got_texts)
     matched = sum(1 for m in mapping if m is not None)
-    if matched >= max(1, len(targets) // 2):
-        for w, idx in zip(targets, mapping, strict=True):
+    if matched >= max(1, len(proxy_words) // 2):
+        for pw, idx in zip(proxy_words, mapping, strict=True):
             if idx is None:
                 continue
             _, s, e = items[idx]
-            w.start = offset + float(s)
-            w.end = offset + float(e)
-            # Honest confidence: collapsed zero-duration NAR tokens never get 0.85.
-            w.confidence = 0.05 if (float(e) - float(s)) < 0.03 else 0.85
+            pw.start = offset + float(s)
+            pw.end = offset + float(e)
+            pw.confidence = 0.05 if (float(e) - float(s)) < 0.03 else 0.85
+        for orig_w, proxies in proxy_groups:
+            timed_p = [pw for pw in proxies if pw.timed]
+            if timed_p:
+                orig_w.start = timed_p[0].start
+                orig_w.end = timed_p[-1].end
+                orig_w.confidence = min(pw.confidence or 0.85 for pw in timed_p)
         return
 
     # Character-span fallback (e.g. Japanese/Chinese where aligner returns per-character items).
@@ -216,6 +235,276 @@ def _anchors_verified(lines: list[Line], islands: list[Island]) -> bool:
     return (close / len(core_dists)) >= 0.82 and p90 <= 3.5 and core_dists[0] <= 5.0
 
 
+def _is_closed_hum(text: str) -> bool:
+    alpha = "".join(ch for ch in text.lower() if ch.isalpha())
+    return alpha in {"hm", "hmm", "hmmm", "mm", "mmm"}
+
+
+def _find_rhythmic_burst(
+    nuclei: list[float], t0: float, t1: float, beats: int
+) -> tuple[float, float] | None:
+    """Locate the most regular `beats`-syllable rhythmic burst inside `[t0, t1]`."""
+    cand = [t for t in nuclei if t0 - 0.05 <= t <= t1 + 0.05]
+    if len(cand) < beats or beats < 2:
+        return None
+    best_score = 1e9
+    best_span: tuple[float, float] | None = None
+    for k in range(len(cand) - beats + 1):
+        seq = cand[k : k + beats]
+        dts = [b - a for a, b in zip(seq, seq[1:], strict=False)]
+        if any(dt < 0.20 or dt > 0.85 for dt in dts):
+            continue
+        mean_dt = sum(dts) / len(dts)
+        variance = sum((dt - mean_dt) ** 2 for dt in dts) / len(dts)
+        # Prefer tight rhythmic regularity (low tempo variance, ~0.35-0.55s beat spacing).
+        score = variance + 0.08 * abs(mean_dt - 0.45)
+        if score < best_score:
+            best_score = score
+            best_span = (max(t0, seq[0] - 0.05), min(t1, seq[-1] + max(0.35, mean_dt * 1.6)))
+    return best_span
+
+
+def align_nonlexical_lines_to_breaths(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    nuclei: list[float],
+    frame_s: float,
+    *,
+    duration: float,
+    line_bounds: list[tuple[float, float]] | None = None,
+) -> None:
+    """Re-layout pure non-lexical vocalization lines (`Ohh, ohh`, `Ohh, mah-mah-mah-mah, hm, hm`)
+    across real breath-delimited sub-phrases whenever Qwen3 dumps all tokens into the first few
+    seconds and leaves >2.0s of active singing uncovered.
+    """
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0:
+        return
+
+    for i, line in enumerate(lines):
+        alignable = [w for w in line.words if is_alignable(w.text)]
+        if len(alignable) < 2 or not all(is_nonlexical_word(w.text) for w in alignable):
+            continue
+
+        prev_end = lines[i - 1].end if (i > 0 and lines[i - 1].end is not None) else 0.0
+        if line_bounds is not None and i < len(line_bounds):
+            b_lo, b_hi = line_bounds[i]
+            win_lo = max(prev_end + 0.06, b_lo)
+            if i + 1 < len(lines):
+                nxt_ln = lines[i + 1]
+                nxt_align = [w for w in nxt_ln.words if is_alignable(w.text)]
+                nxt_is_nonlex = bool(nxt_align) and all(
+                    is_nonlexical_word(w.text) for w in nxt_align
+                )
+                if i + 1 < len(line_bounds) and nxt_is_nonlex:
+                    win_hi = min(b_hi, line_bounds[i + 1][0] + 0.15)
+                elif nxt_ln.start is not None:
+                    win_hi = min(b_hi, float(nxt_ln.start) - 0.06)
+                else:
+                    win_hi = b_hi
+            else:
+                win_hi = min(duration, max(b_hi, win_lo + 20.0))
+        else:
+            win_lo = max(prev_end + 0.06, float(line.start or 0.0))
+            nxt_s = (
+                float(lines[i + 1].start)  # type: ignore[arg-type]
+                if (i + 1 < len(lines) and lines[i + 1].start is not None)
+                else min(duration, win_lo + 18.0)
+            )
+            win_hi = nxt_s - 0.06
+
+        if win_hi - win_lo < 1.2:
+            continue
+        f_lo = max(0, int(win_lo / frame_s))
+        f_hi = min(n, int(round(win_hi / frame_s)))
+        if f_hi - f_lo < 10:
+            continue
+        win_peak = max(levels_db[f_lo:f_hi])
+        if win_peak < -42.0:
+            continue
+
+        sung_floor = max(-37.0, win_peak - 19.0)
+        sung_frames = [
+            f
+            for f in range(f_lo, f_hi)
+            if levels_db[f] >= sung_floor
+            and (active[f] or levels_db[f] >= max(-34.0, win_peak - 18.0))
+        ]
+        if len(sung_frames) * frame_s < 1.2:
+            continue
+        first_t = max(win_lo, sung_frames[0] * frame_s)
+        last_t = min(win_hi, (sung_frames[-1] + 1) * frame_s)
+
+        cur_start = float(line.start) if line.start is not None else last_t
+        cur_end = float(line.end) if line.end is not None else first_t
+        if (
+            all(w.timed for w in alignable)
+            and (last_t - cur_end) <= 2.0
+            and (cur_start - first_t) <= 2.0
+        ):
+            continue
+
+        # Segment [first_t, last_t] into breath-delimited sub-phrases.
+        f0 = sung_frames[0]
+        f1 = sung_frames[-1] + 1
+        win_rad = max(5, int(round(0.60 / frame_s)))
+        is_breath = [False] * (f1 - f0)
+        for f in range(f0, f1):
+            db = levels_db[f]
+            if db < sung_floor:
+                is_breath[f - f0] = True
+                continue
+            left_pk = max(levels_db[max(f0, f - win_rad) : f + 1])
+            right_pk = max(levels_db[f : min(f1, f + win_rad)])
+            if db <= min(left_pk, right_pk) - 8.5:
+                is_breath[f - f0] = True
+
+        min_breath_f = max(3, int(round(0.12 / frame_s)))
+        sub_phrases: list[tuple[float, float, float]] = []  # (start_s, end_s, mean_db)
+        cur_s: int | None = None
+        b_run = 0
+        for idx_rel, br in enumerate(is_breath):
+            f = f0 + idx_rel
+            if not br:
+                if cur_s is None:
+                    cur_s = f
+                b_run = 0
+            else:
+                b_run += 1
+                if cur_s is not None and b_run >= min_breath_f:
+                    sp_e = f - b_run + 1
+                    if (sp_e - cur_s) * frame_s >= 0.35:
+                        mdb = sum(levels_db[cur_s:sp_e]) / max(1, sp_e - cur_s)
+                        sub_phrases.append((cur_s * frame_s, sp_e * frame_s, mdb))
+                    cur_s = None
+        if cur_s is not None and (f1 - cur_s) * frame_s >= 0.35:
+            mdb = sum(levels_db[cur_s:f1]) / max(1, f1 - cur_s)
+            sub_phrases.append((cur_s * frame_s, f1 * frame_s, mdb))
+
+        if not sub_phrases:
+            sub_phrases = [(first_t, last_t, win_peak)]
+
+        # Separate trailing closed-mouth hums (`hm, hm`) onto trailing softer hum sub-phrase(s)
+        # when a clear breath + >=6 dB softness drop marks the hum coda.
+        tail_hums = 0
+        while tail_hums < len(alignable) - 1 and _is_closed_hum(
+            alignable[len(alignable) - 1 - tail_hums].text
+        ):
+            tail_hums += 1
+
+        main_words = alignable
+        main_sps = sub_phrases
+        if tail_hums > 0 and len(sub_phrases) >= 2 and sub_phrases[-1][2] <= win_peak - 6.0:
+            hum_words = alignable[-tail_hums:]
+            h_s, h_e, _ = sub_phrases[-1]
+            h_step = max(0.20, (h_e - h_s) / len(hum_words))
+            for k, hw in enumerate(hum_words):
+                hw.start = round(h_s + k * h_step, 3)
+                hw.end = round(
+                    min(h_e, h_s + (k + 1) * h_step - (0.04 if k + 1 < len(hum_words) else 0.0)), 3
+                )
+                hw.confidence = 0.75
+            main_words = alignable[:-tail_hums]
+            main_sps = sub_phrases[:-1]
+
+        if not main_words or not main_sps:
+            continue
+
+        m_lo = main_sps[0][0]
+        m_hi = main_sps[-1][1]
+        # Check if one of `main_words` is a >=3-beat rhythmic repeat (`mah-mah-mah-mah`) that locks
+        # onto a clear rhythmic syllable-nucleus burst inside [m_lo, m_hi].
+        rhythmic_idx = next(
+            (k for k, w in enumerate(main_words) if len(expand_rhythmic_word(w.text)) >= 3),
+            None,
+        )
+        placed = False
+        if rhythmic_idx is not None:
+            beats = len(expand_rhythmic_word(main_words[rhythmic_idx].text))
+            # Search inside the sub-phrase overlapping the middle/back of main_sps
+            burst = _find_rhythmic_burst(nuclei, m_lo, m_hi, beats)
+            if burst is not None:
+                b_s, b_e = burst
+                # Extend b_e to the end of whichever sub-phrase contains b_s
+                for sp_s, sp_e, _ in main_sps:
+                    if sp_s - 0.15 <= b_s <= sp_e:
+                        b_e = min(sp_e, max(b_e, sp_e))
+                        break
+                rw = main_words[rhythmic_idx]
+                rw.start = round(b_s, 3)
+                rw.end = round(min(b_e, b_s + 5.95), 3)
+                rw.confidence = 0.80
+                before_ws = main_words[:rhythmic_idx]
+                after_ws = main_words[rhythmic_idx + 1 :]
+                if before_ws:
+                    _distribute_words_over_subphrases(
+                        before_ws,
+                        [(s, min(e, b_s - 0.06)) for s, e, _ in main_sps if s < b_s - 0.15],
+                        m_lo,
+                        max(m_lo + 0.2, b_s - 0.06),
+                    )
+                if after_ws:
+                    _distribute_words_over_subphrases(
+                        after_ws,
+                        [(max(s, rw.end + 0.06), e) for s, e, _ in main_sps if e > rw.end + 0.15],
+                        min(m_hi - 0.2, rw.end + 0.06),
+                        m_hi,
+                    )
+                placed = True
+
+        if not placed:
+            _distribute_words_over_subphrases(
+                main_words, [(s, e) for s, e, _ in main_sps], m_lo, m_hi
+            )
+
+
+def _distribute_words_over_subphrases(
+    words: list[Word],
+    sps: list[tuple[float, float]],
+    fallback_lo: float,
+    fallback_hi: float,
+) -> None:
+    """Place `words` across breath-delimited `(start, end)` sub-phrases without bridging breaths."""
+    if not words:
+        return
+    clean_sps = [(s, e) for s, e in sps if e - s >= 0.20]
+    if not clean_sps:
+        clean_sps = [(fallback_lo, max(fallback_lo + 0.2 * len(words), fallback_hi))]
+
+    if len(words) == len(clean_sps):
+        for w, (s, e) in zip(words, clean_sps, strict=True):
+            w.start = round(s, 3)
+            w.end = round(min(e, s + 5.95), 3)
+            w.confidence = 0.75
+        return
+
+    total_dur = sum(e - s for s, e in clean_sps)
+    step = total_dur / len(words)
+    cursor_sp = 0
+    cursor_t = clean_sps[0][0]
+    for k, w in enumerate(words):
+        if cursor_sp >= len(clean_sps):
+            cursor_sp = len(clean_sps) - 1
+        sp_s, sp_e = clean_sps[cursor_sp]
+        s = max(cursor_t, sp_s)
+        rem_in_sp = sp_e - s
+        if k == len(words) - 1:
+            e = clean_sps[-1][1] if cursor_sp == len(clean_sps) - 1 else sp_e
+        elif rem_in_sp <= step * 1.25 and cursor_sp + 1 < len(clean_sps):
+            e = sp_e
+            cursor_sp += 1
+            cursor_t = clean_sps[cursor_sp][0]
+        else:
+            e = min(sp_e, s + step)
+            cursor_t = e
+        if e - s > 5.95:
+            e = s + 5.95
+        w.start = round(s, 3)
+        w.end = round(max(s + 0.08, e), 3)
+        w.confidence = 0.75
+
+
 class Qwen3Aligner:
     """Four-stage frontier aligner: vocal islands -> coarse ASR match -> Qwen3 -> F0 polish."""
 
@@ -327,7 +616,7 @@ class Qwen3Aligner:
                 if not alignable or chunk.end - chunk.start < 0.1:
                     continue
                 chunk_wav = _slice_chunk(audio, chunk.start, chunk.end, tmp_dir / f"chunk_{ci}.wav")
-                text = " ".join(normalize_melisma_word(w.text) for w in alignable)
+                text = " ".join(part for w in alignable for part in expand_rhythmic_word(w.text))
                 try:
                     with self._torch.inference_mode():
                         res = self.model.align(
@@ -384,7 +673,7 @@ class Qwen3Aligner:
                 out, offset, feats.active, feats.levels_db, feats.frame_s
             )
 
-        # Stage 4: Sustained sung-vowel hold, trailing inline parentheticals, onset snap, legato.
+        # Stage 4: Sustained sung-vowel hold, breath-locked non-lexical layout, parentheticals.
         fit_to_voicing(
             out,
             feats.active,
@@ -392,6 +681,16 @@ class Qwen3Aligner:
             feats.frame_s,
             has_f0=feats.has_f0,
             levels_db=feats.levels_db,
+            onset_strength=feats.onset_strength,
+        )
+        align_nonlexical_lines_to_breaths(
+            out,
+            feats.active,
+            feats.levels_db,
+            nuclei,
+            feats.frame_s,
+            duration=feats.duration,
+            line_bounds=line_bounds,
         )
         for li, pwords in paren_tails:
             mw = [w for w in out[li].words if w.timed]
@@ -455,6 +754,8 @@ class Qwen3Aligner:
             alignable = [w for w in line.words if is_alignable(w.text)]
             if len(alignable) < 2 or line.start is None or line.end is None:
                 continue
+            if all(is_nonlexical_word(w.text) for w in alignable):
+                continue  # non-lexical vocalizations are handled by singing Qwen3 + breath layout
             span = line.end - line.start
             if span <= 0.15 or (span / len(alignable)) > 0.75:
                 continue  # slow/melisma line: keep singing-trained Qwen3 timings

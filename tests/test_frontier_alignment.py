@@ -256,6 +256,78 @@ def test_fit_to_voicing_holds_across_nasal_and_vibrato_f0_dips_without_reverb_bl
     assert lines[0].words[-1].end == pytest.approx(2.36, abs=0.04)
 
 
+def test_oneshot_rhythmic_expansion_reattack_stop_nonlex_breaths_and_uncovered_eval():
+    from deepcuts.evals import check_alignment, check_uncovered_vocals
+    from deepcuts.stages.align.matching import expand_rhythmic_word, normalize_melisma_word
+    from deepcuts.stages.align.qwen3 import align_nonlexical_lines_to_breaths, map_qwen_tokens
+
+    # 1. Single-note vowel extension collapses, while multi-beat rhythmic repeats expand!
+    assert normalize_melisma_word("why-y") == "why"
+    assert normalize_melisma_word("oh-oh") == "oh"
+    assert expand_rhythmic_word("mah-mah-mah-mah,") == ["mah", "mah", "mah", "mah,"]
+
+    w_mah = Word(text="mah-mah-mah-mah,")
+    map_qwen_tokens(
+        [w_mah],
+        [
+            ("mah", 10.25, 10.70),
+            ("mah", 10.74, 11.18),
+            ("mah", 11.20, 11.70),
+            ("mah", 11.72, 13.10),
+        ],
+        offset=170.0,
+    )
+    assert (w_mah.start, w_mah.end) == (180.25, 183.10)
+
+    # 2. Re-attack guard stops "meat" before an un-transcribed "yeah" surge, and check_uncovered_vocals flags "yeah"!
+    fs = 0.02
+    # 0..2.2s "meat" (-18 tapering to -23.5 dB), then 2.4..5.6s "yeah" surging back to -16.5 dB
+    levels = [-18.0] * 60 + [-23.5] * 60 + [-16.5] * 160 + [-70.0] * 20
+    active = [True] * 280 + [False] * 20
+    meat_line = [Line(words=[W("meat", 0.0, 1.8, 0.85)])]
+    fit_to_voicing(meat_line, active, active, fs, has_f0=True, levels_db=levels)
+    assert meat_line[0].words[0].end <= 2.45
+    uncov = check_uncovered_vocals(meat_line, active, levels, fs, min_gap_s=2.0)
+    assert any(iss.code == "uncovered_vocals" for iss in uncov)
+
+    # 3. Breath-delimited non-lexical outro (`Ohh, ohh, mah-mah-mah-mah, hm, hm`) locks onto breath
+    #    sub-phrases, rhythmic nuclei burst, and softer hum coda without triggering runaway_word!
+    outro_db = (
+        [-19.0] * 50  # 0.0..1.0s: "Ohh,"
+        + [-42.0] * 10  # 1.0..1.2s: breath
+        + [-18.0] * 340  # 1.2..8.0s: "ohh," + 4-beat "mah-mah-mah-mah,"
+        + [-45.0] * 15  # 8.0..8.3s: breath
+        + [-28.0] * 130  # 8.3..10.9s: softer "hm, hm" coda
+    )
+    outro_act = [db > -36.0 for db in outro_db]
+    outro_nuclei = [0.10, 1.25, 5.25, 5.70, 6.15, 6.60, 8.35, 9.65]
+    outro_lines = [
+        Line(
+            words=[
+                W("Ohh,", 1.3, 1.6, 0.3),
+                W("ohh,", 1.6, 2.0, 0.3),
+                W("mah-mah-mah-mah,", 2.0, 2.3, 0.3),
+                W("hm,", 2.3, 2.5, 0.3),
+                W("hm", 2.5, 2.7, 0.3),
+            ],
+            anchor=0.1,
+        )
+    ]
+    align_nonlexical_lines_to_breaths(
+        outro_lines,
+        outro_act,
+        outro_db,
+        outro_nuclei,
+        fs,
+        duration=11.0,
+        line_bounds=[(0.0, 11.0)],
+    )
+    ws = outro_lines[0].words
+    assert ws[0].start <= 0.10 and ws[2].start == pytest.approx(5.20, abs=0.15)
+    assert ws[3].start >= 8.20 and ws[4].end >= 10.70
+    assert check_alignment(outro_lines) == []
+
+
 def test_snap_to_onsets_pulls_late_word_start_to_vocal_attack():
     fs = 0.02
     # Sharp energy onset at frame 50 (1.00s); aligner placed word start 40ms late at 1.04s

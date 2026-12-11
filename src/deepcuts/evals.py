@@ -23,6 +23,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from deepcuts.models import Line, StemSet
+from deepcuts.stages.align.matching import is_nonlexical_word
 from deepcuts.workspace import SongDir
 
 MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
@@ -41,6 +42,7 @@ class HealthIssue:
         "orphan_lead_word",
         "anchor_drift",
         "lead_in_backing",
+        "uncovered_vocals",
     ]
     line_idx: int  # 0-based
     detail: str
@@ -208,16 +210,21 @@ def check_alignment(
         prev_line_end = float(timed[-1].end)  # type: ignore[arg-type]
 
         # Split line: gap > max_word_gap between consecutive words in the same line.
+        # Pure non-lexical vocalization lines ("Ohh, ohh, mah-mah-mah-mah, hm, hm")
+        # legitimately span multi-second breath pauses across an outro vamp.
+        eff_gap = (
+            max(max_word_gap, 8.0)
+            if all(is_nonlexical_word(w.text) for w in timed)
+            else max_word_gap
+        )
         gaps = [
             b.start - a.end  # type: ignore[operator]
             for a, b in zip(timed, timed[1:], strict=False)
-            if b.start - a.end > max_word_gap  # type: ignore[operator]
+            if b.start - a.end > eff_gap  # type: ignore[operator]
         ]
         if gaps:
             issues.append(
-                HealthIssue(
-                    "split_line", i, f"intra-line gap of {max(gaps):.1f}s (> {max_word_gap}s)"
-                )
+                HealthIssue("split_line", i, f"intra-line gap of {max(gaps):.1f}s (> {eff_gap}s)")
             )
 
         # Runaway single word (> max_word_dur).
@@ -377,6 +384,8 @@ def evaluate_song(song: SongDir, spec: GoldenSpec, *, check_stems: bool = True) 
         # (i.e. backing vocals are kept in the karaoke mix).
         if stems.karaoke.exists() and stems.instrumental.exists():
             issues.extend(check_stem_leakage(stems, aln.lines))
+        if stems.vocals.exists():
+            issues.extend(_check_song_uncovered_vocals(stems.vocals, aln.lines))
 
     line_results: list[LineCheckResult] = []
     for gl in spec.lines:
@@ -426,6 +435,103 @@ def evaluate_song(song: SongDir, spec: GoldenSpec, *, check_stems: bool = True) 
             )
         )
     return EvalResult(spec=spec, song_name=song.name, line_results=line_results, issues=issues)
+
+
+def check_uncovered_vocals(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    *,
+    min_gap_s: float = 2.2,
+    pad_s: float = 0.25,
+) -> list[HealthIssue]:
+    """Flag loud sung vocal stretches (`>= min_gap_s`) that have zero aligned lyric words over them
+    (e.g. an un-transcribed post-line ad-lib like 'yeah' or a missing outro verse).
+    """
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0 or not lines:
+        return []
+    ranked = sorted(levels_db[:n])
+    loud = ranked[min(n - 1, int(0.96 * n))]
+    loud_floor = max(-28.0, loud - 12.5)
+
+    covered = [False] * n
+    pad_f = max(1, int(round(pad_s / frame_s)))
+    timed_lines = [
+        (i, ln.start, ln.end)
+        for i, ln in enumerate(lines)
+        if ln.start is not None and ln.end is not None
+    ]
+    for ln in lines:
+        word_spans = [
+            (float(w.start), float(w.end))
+            for w in ln.words
+            if w.start is not None and w.end is not None
+        ]
+        spans = (
+            word_spans
+            if word_spans
+            else (
+                [(float(ln.start), float(ln.end))]
+                if ln.start is not None and ln.end is not None
+                else []
+            )
+        )
+        for s, e in spans:
+            f0 = max(0, int(s / frame_s) - pad_f)
+            f1 = min(n, int(round(e / frame_s)) + pad_f)
+            for f in range(f0, f1):
+                covered[f] = True
+
+    max_dip = max(1, int(round(0.20 / frame_s)))
+    issues: list[HealthIssue] = []
+    f = 0
+    while f < n:
+        if covered[f] or not (active[f] and levels_db[f] >= loud_floor):
+            f += 1
+            continue
+        run_start = f
+        last_good = f
+        dip = 0
+        f += 1
+        while f < n and not covered[f]:
+            if active[f] and levels_db[f] >= loud_floor:
+                last_good = f
+                dip = 0
+            else:
+                dip += 1
+                if dip > max_dip:
+                    break
+            f += 1
+        dur = (last_good - run_start + 1) * frame_s
+        if dur >= min_gap_s:
+            t0 = run_start * frame_s
+            t1 = (last_good + 1) * frame_s
+            nearest_idx = (
+                min(
+                    timed_lines,
+                    key=lambda item: min(abs(float(item[1]) - t0), abs(float(item[2]) - t0)),
+                )[0]  # type: ignore[arg-type]
+                if timed_lines
+                else 0
+            )
+            issues.append(
+                HealthIssue(
+                    "uncovered_vocals",
+                    nearest_idx,
+                    f"{dur:.1f}s of unaligned singing at {t0:.1f}–{t1:.1f}s (missing ad-lib or verse?)",
+                    severity="warn",
+                )
+            )
+    return issues
+
+
+def _check_song_uncovered_vocals(vocals_wav: Path, lines: list[Line]) -> list[HealthIssue]:
+    from deepcuts.stages.align.islands import extract_vocal_features
+
+    feats = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
+    return check_uncovered_vocals(lines, feats.active, feats.levels_db, feats.frame_s)
 
 
 def ready_for_publish(lines: list[Line]) -> tuple[bool, list[HealthIssue]]:

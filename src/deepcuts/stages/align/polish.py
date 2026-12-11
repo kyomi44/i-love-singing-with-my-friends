@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from deepcuts.models import Line
 from deepcuts.stages.align.coarse import LineMatch
+from deepcuts.stages.align.matching import is_nonlexical_word
 
 
 def fit_to_voicing(
@@ -27,6 +28,7 @@ def fit_to_voicing(
     *,
     has_f0: bool = False,
     levels_db: list[float] | None = None,
+    onset_strength: list[float] | None = None,
     max_hold: float = 5.95,
 ) -> None:
     """In place: trim words to active singing and hold through sustained sung vowels.
@@ -41,6 +43,7 @@ def fit_to_voicing(
         return
     voicing = f0_voiced if (has_f0 and f0_voiced is not None and len(f0_voiced) == n) else active
     has_levels = levels_db is not None and len(levels_db) == n
+    has_onsets = onset_strength is not None and len(onset_strength) == n
 
     # 1. Trim padding outside active singing.
     for w in words:
@@ -88,6 +91,7 @@ def fit_to_voicing(
             w.end = max(w.end, min(f * frame_s, cap))  # type: ignore[type-var]
             continue
 
+        is_nonlex = is_nonlexical_word(w.text)
         cap = min(max(w.end, next_start - 0.04), w.start + max_hold)  # type: ignore[operator,type-var]
         if cap <= w.end:  # type: ignore[operator]
             continue
@@ -98,10 +102,32 @@ def fit_to_voicing(
 
         f_start = max(0, int(w.start / frame_s))  # type: ignore[operator]
         f_end_init = int(round(w.end / frame_s))  # type: ignore[operator]
+        f_reattack_guard = max(f_end_init + int(0.16 / frame_s), f_start + int(1.0 / frame_s))
         f_lim = min(n, int(round(cap / frame_s)))
         last_sung_f = f_end_init
         dip = 0
         for f in range(f_start, f_lim):
+            # Stop holding a lexical word if the singer articulates a distinct new word/ad-lib
+            # re-attack after the aligner's offset (e.g. "meat" tapering to -23dB -> "yeah"
+            # surging +5.5dB back to -17dB at 157.5s, including 60-80ms vowel-glide attacks).
+            if not is_nonlex and has_levels and f >= f_reattack_guard:
+                win_pre = levels_db[max(f_start, f - 18) : max(f_start, f - 2)]  # type: ignore[index]
+                if len(win_pre) >= 8:
+                    hi_cur = min(n, f + 3)
+                    cur_db = sum(levels_db[f:hi_cur]) / max(1, hi_cur - f)  # type: ignore[index]
+                    rmean = sum(win_pre) / len(win_pre)
+                    rmin = min(win_pre)
+                    sharp_single = (
+                        has_onsets and onset_strength[f] >= 0.35 and (levels_db[f] - rmin) >= 3.8
+                    )  # type: ignore[index]
+                    glide_surge = (
+                        cur_db >= voiced_floor
+                        and (cur_db - rmean) >= 4.2
+                        and (cur_db - rmin) >= 5.2
+                    )
+                    if sharp_single or glide_surge:
+                        last_sung_f = min(last_sung_f, max(f_end_init, f - 2))
+                        break
             if has_levels:
                 db = levels_db[f]  # type: ignore[index]
                 # Continues a verified word through raspy/overdriven belts (`db >= belt_floor`) even

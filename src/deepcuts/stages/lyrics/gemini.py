@@ -82,11 +82,11 @@ def _build_prompt(
         "no markdown code fences, no section headers like [Chorus] or [Verse].\n"
         "2. Transcribe ONLY words actually sung aloud in this vocal stem. Never invent words "
         "during instrumental breaks.\n"
-        "3. Keep real sung lines and real repeated refrains/live variations exactly as performed.\n"
-        "4. Omit phantom parenthetical echoes that are not audibly sung in this vocal stem.\n"
-        "5. Do NOT invent awkward phonetic guesses like 'mah-mah-mah-mah' or 'hm, hm' for pure "
-        "wordless humming/vocalizations; either keep a single simple 'Ooh' if clearly articulated "
-        "or omit pure wordless humming.\n"
+        "3. Keep EVERY audible sung word, post-line ad-lib (e.g. a trailed 'yeah' after a line), "
+        "repeated refrain, and live variation exactly as performed.\n"
+        "4. Omit phantom parenthetical echoes ONLY when that time span is genuinely silent in this vocal stem.\n"
+        "5. Keep audible rhythmic vocalizations and hums ('Ohh, ohh', 'mah-mah-mah-mah', 'hm, hm', 'la-la') "
+        "when the singer actually vocalizes them in the stem — never delete real sung outro vocalizations.\n"
         "6. Keep timestamps monotonically increasing and aligned to when each sung line begins."
     )
     if mode == "verify" and draft_lyrics:

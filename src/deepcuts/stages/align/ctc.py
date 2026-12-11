@@ -197,6 +197,7 @@ class CtcAligner:
             feats.frame_s,
             has_f0=feats.has_f0,
             levels_db=feats.levels_db,
+            onset_strength=feats.onset_strength,
         )
         snap_to_onsets(
             out,
