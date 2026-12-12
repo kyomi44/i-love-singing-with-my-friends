@@ -230,3 +230,55 @@ def test_shining_uncovered_vocal_bars_are_blocking_errors_and_anchor_locked() ->
     assert l1.end is not None and abs(l1.end - 10.5) <= 0.25
     assert check_uncovered_vocals(lines, active, levels, frame_s) == []
     assert check_alignment(lines) == []
+
+
+def test_flat_fallback_bar_blocked_and_rejected_by_monotonic_ratchet() -> None:
+    from deepcuts.stages.align.prosody import ratchet_bar_edits
+
+    frame_s = 0.02
+    n = int(30.0 / frame_s)
+    active = [True] * n
+    levels = [-10.0] * n
+
+    # Healthy Qwen3 alignment of Rolling Stones (Live) Bar 1: held "I" + held "wrong"
+    good_l1 = Line(
+        words=[
+            Word(text="I", start=18.88, end=19.45, confidence=0.88),
+            Word(text="will", start=19.45, end=19.72, confidence=0.91),
+            Word(text="keep", start=19.72, end=20.12, confidence=0.94),
+            Word(text="breaking", start=20.12, end=21.02, confidence=0.89),
+            Word(text="cups", start=21.02, end=21.95, confidence=0.92),
+            Word(text="until", start=21.95, end=22.48, confidence=0.90),
+            Word(text="my", start=22.48, end=22.86, confidence=0.87),
+            Word(text="left", start=22.86, end=23.38, confidence=0.93),
+            Word(text="hand", start=23.38, end=23.88, confidence=0.91),
+            Word(text="looks", start=23.88, end=24.38, confidence=0.89),
+            Word(text="wrong", start=24.38, end=26.04, confidence=0.95),
+        ]
+    )
+    assert check_alignment([good_l1]) == []
+
+    # Flat 0.57s/syllable fallback bar (conf=0.35)
+    flat_l1 = Line(
+        words=[
+            Word(text="I", start=18.88, end=19.46, confidence=0.35),
+            Word(text="will", start=19.46, end=20.02, confidence=0.35),
+            Word(text="keep", start=20.02, end=20.60, confidence=0.35),
+            Word(text="breaking", start=20.60, end=21.74, confidence=0.35),
+            Word(text="cups", start=21.74, end=22.32, confidence=0.35),
+            Word(text="until", start=22.32, end=23.46, confidence=0.35),
+            Word(text="my", start=23.46, end=24.04, confidence=0.35),
+            Word(text="left", start=24.04, end=24.60, confidence=0.35),
+            Word(text="hand", start=24.60, end=25.18, confidence=0.35),
+            Word(text="looks", start=25.18, end=25.74, confidence=0.35),
+            Word(text="wrong", start=25.74, end=26.34, confidence=0.35),
+        ]
+    )
+    flat_issues = check_alignment([flat_l1])
+    assert any(x.code == "flat_fallback_bar" and x.severity == "error" for x in flat_issues)
+
+    # Monotonic ratchet must reject a post-processor that overwrote good_l1 with flat_l1
+    cur = [flat_l1]
+    ratchet_bar_edits([good_l1], cur, active, levels, frame_s, "bad_stage")
+    assert cur[0].words[-1].start == 24.38
+    assert check_alignment(cur) == []

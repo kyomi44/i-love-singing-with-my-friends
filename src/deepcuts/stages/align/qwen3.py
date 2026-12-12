@@ -645,6 +645,63 @@ class Qwen3Aligner:
                         exc,
                     )
 
+            # Stage 3b: Single-bar Qwen3 rescue for any line dropped inside a multi-line stanza
+            # chunk (e.g. repeated refrains skipped by multi-line attention) so `fill_missing`
+            # never falls back to blind character-length linear interpolation (`conf=0.0`).
+            rescue_bounds = (
+                stanza_line_bounds
+                if stanza_line_bounds is not None
+                else [(m.start, m.end) for m in matches]
+            )
+            for li, ln_r in enumerate(out):
+                al_r = [w for w in ln_r.words if is_alignable(w.text)]
+                if (
+                    not al_r
+                    or all(w.timed for w in al_r)
+                    or all(is_nonlexical_word(w.text) for w in al_r)
+                ):
+                    continue
+                prev_ends = [float(w.end) for p in out[:li] for w in p.words if w.end is not None]
+                next_starts = [
+                    float(w.start) for nx in out[li + 1 :] for w in nx.words if w.start is not None
+                ]
+                b_lo, b_hi = rescue_bounds[li] if li < len(rescue_bounds) else (0.0, feats.duration)
+                r_lo = max(prev_ends[-1] + 0.04 if prev_ends else 0.0, b_lo - 0.35)
+                r_hi = min(
+                    next_starts[0] - 0.04 if next_starts else feats.duration,
+                    max(b_hi + 1.5, r_lo + 4.5),
+                )
+                if r_hi - r_lo < 0.35 and next_starts:
+                    r_lo = max(0.0, (prev_ends[-1] + 0.02) if prev_ends else b_lo)
+                    r_hi = min(feats.duration, next_starts[0] - 0.02)
+                if r_hi - r_lo < 0.25 or r_hi - r_lo > 28.0:
+                    continue
+                for w in ln_r.words:
+                    w.start = w.end = w.confidence = None
+                retry_wav = _slice_chunk(audio, r_lo, r_hi, tmp_dir / f"retry_line_{li}.wav")
+                r_text = " ".join(part for w in al_r for part in expand_rhythmic_word(w.text))
+                try:
+                    with self._torch.inference_mode():
+                        res_r = self.model.align(
+                            audio=str(retry_wav),
+                            text=r_text,
+                            language=lang_name,
+                        )
+                    r_items = [
+                        (str(item.text), float(item.start_time), float(item.end_time))
+                        for item in (res_r[0] if res_r else [])
+                    ]
+                    map_qwen_tokens(ln_r.words, r_items, offset=r_lo)
+                    log.info(
+                        "single-bar Qwen3 rescued dropped line %d in %.2f-%.2fs: %s",
+                        li + 1,
+                        r_lo,
+                        r_hi,
+                        ln_r.text,
+                    )
+                except Exception as exc:
+                    log.debug("single-bar Qwen3 rescue failed on line %d: %s", li + 1, exc)
+
         # Free VRAM before loading 20ms CTC refinement (crucial on 8GB cards like RTX 2080).
         if self.device.startswith("cuda"):
             self._torch.cuda.empty_cache()
@@ -671,7 +728,20 @@ class Qwen3Aligner:
                 nuclei,
                 feats.frame_s,
                 ctc_repair=ctc_repair,
+                levels_db=feats.levels_db,
+                onset_strength=feats.onset_strength,
             )
+
+        from deepcuts.stages.align.prosody import (
+            enforce_acoustic_bar_invariants,
+            ratchet_bar_edits,
+            repair_prosody_and_cutoffs,
+        )
+
+        # Monotonic per-bar quality snapshot: no post-Qwen3 stage can worsen a bar's defect score
+        # or overwrite real acoustic word timings with flat uniform spacing.
+        snap = [ln.model_copy(deep=True) for ln in out]
+
         self._refine_lines_with_ctc(
             out,
             feats.active,
@@ -680,6 +750,10 @@ class Qwen3Aligner:
             line_bounds=line_bounds,
             levels_db=feats.levels_db,
         )
+        snap = ratchet_bar_edits(
+            snap, out, feats.active, feats.levels_db, feats.frame_s, "ctc_refine"
+        )
+
         repaired = repair_pileups(
             out,
             feats.active,
@@ -688,9 +762,14 @@ class Qwen3Aligner:
             duration=feats.duration,
             realign_fn=ctc_repair,
             line_bounds=line_bounds,
+            levels_db=feats.levels_db,
+            onset_strength=feats.onset_strength,
         )
         if repaired:
             log.info("singability repair fixed %d collapsed/frozen span(s)", repaired)
+        snap = ratchet_bar_edits(
+            snap, out, feats.active, feats.levels_db, feats.frame_s, "repair_pileups"
+        )
 
         # Recover post-silence line entrances where Qwen3 skipped a soft opening consonant/syllable
         # (e.g. breathy "Wishing they..." or "Maybe yes..." after a clean silent pause).
@@ -703,12 +782,18 @@ class Qwen3Aligner:
             feats.frame_s,
             ctc_repair=ctc_repair,
         )
+        snap = ratchet_bar_edits(
+            snap, out, feats.active, feats.levels_db, feats.frame_s, "recover_entrances"
+        )
 
         # Recover missed opening melisma entrances on verified anchored lines (e.g. a 6s held
         # "Ohhhhh, hm" split by a micro-breath where Qwen3 latched onto the post-breath tail).
         if per_line_chunks and offset is not None:
             self._recover_anchored_melisma_starts(
                 out, offset, feats.active, feats.levels_db, feats.frame_s
+            )
+            snap = ratchet_bar_edits(
+                snap, out, feats.active, feats.levels_db, feats.frame_s, "recover_melisma"
             )
 
         # Stage 4: Sustained sung-vowel hold, closed-loop Stage 3.6 prosody/cutoff/chorus repair,
@@ -722,7 +807,9 @@ class Qwen3Aligner:
             levels_db=feats.levels_db,
             onset_strength=feats.onset_strength,
         )
-        from deepcuts.stages.align.prosody import repair_prosody_and_cutoffs
+        snap = ratchet_bar_edits(
+            snap, out, feats.active, feats.levels_db, feats.frame_s, "fit_to_voicing"
+        )
 
         prosody_fixed = repair_prosody_and_cutoffs(
             out,
@@ -734,6 +821,9 @@ class Qwen3Aligner:
         )
         if prosody_fixed:
             log.info("prosody & chorus-prior repair fixed %d bar(s)", prosody_fixed)
+            snap = ratchet_bar_edits(
+                snap, out, feats.active, feats.levels_db, feats.frame_s, "repair_prosody"
+            )
             fit_to_voicing(
                 out,
                 feats.active,
@@ -742,6 +832,9 @@ class Qwen3Aligner:
                 has_f0=feats.has_f0,
                 levels_db=feats.levels_db,
                 onset_strength=feats.onset_strength,
+            )
+            snap = ratchet_bar_edits(
+                snap, out, feats.active, feats.levels_db, feats.frame_s, "fit_to_voicing_2"
             )
         align_nonlexical_lines_to_breaths(
             out,
@@ -790,10 +883,12 @@ class Qwen3Aligner:
         )
         if self.cfg.legato_gap_close:
             close_legato_gaps(out, feats.active, feats.frame_s)
-        from deepcuts.stages.align.prosody import enforce_acoustic_bar_invariants
-
+        snap_paren = [ln.model_copy(deep=True) for ln in out]
         enforce_acoustic_bar_invariants(
             out, feats.active, feats.levels_db, feats.onset_strength, feats.frame_s
+        )
+        ratchet_bar_edits(
+            snap_paren, out, feats.active, feats.levels_db, feats.frame_s, "acoustic_invariants"
         )
         calibrate_confidence(
             out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
@@ -899,11 +994,14 @@ class Qwen3Aligner:
         frame_s: float,
         *,
         ctc_repair=None,
+        levels_db: list[float] | None = None,
+        onset_strength: list[float] | None = None,
     ) -> None:
         """If Qwen3 skipped a bar inside a multi-line stanza chunk (pushing line `i` >=0.8s past
         line `i+1`'s anchor and crowding line `i+1` >1.1s late), re-partition lines `i` and `i+1`
-        inside their anchored windows via 20ms CTC Viterbi or syllable-nuclei DP.
+        inside their anchored windows via 20ms CTC Viterbi or singing-prosody alignment.
         """
+        from deepcuts.stages.align.prosody import realign_words_with_prosody
         from deepcuts.stages.align.singability import distribute_on_syllable_nuclei
 
         n_lines = len(lines)
@@ -941,9 +1039,20 @@ class Qwen3Aligner:
                             done = True
                     if not done:
                         al_x = [w for w in ln_x.words if is_alignable(w.text)]
-                        distribute_on_syllable_nuclei(
-                            al_x, max(0.0, w0), w1, nuclei, active, frame_s
-                        )
+                        if levels_db:
+                            realign_words_with_prosody(
+                                al_x,
+                                max(0.0, w0),
+                                w1,
+                                active,
+                                levels_db,
+                                onset_strength or [],
+                                frame_s,
+                            )
+                        else:
+                            distribute_on_syllable_nuclei(
+                                al_x, max(0.0, w0), w1, active, nuclei, frame_s
+                            )
                 # Maintain strict monotonicity across the repaired boundary
                 ta2 = [w for w in ln_a.words if w.timed]
                 tb2 = [w for w in ln_b.words if w.timed]
@@ -962,7 +1071,6 @@ class Qwen3Aligner:
         ctc_repair=None,
     ) -> None:
         """Snap/realign any post-silence line entrance that lags a sustained vocal burst by >240ms."""
-        from deepcuts.stages.align.singability import distribute_on_syllable_nuclei
 
         n = min(len(active), len(levels_db)) if levels_db else len(active)
         if n == 0 or frame_s <= 0 or not lines:
@@ -1078,20 +1186,22 @@ class Qwen3Aligner:
             if fixed_by_ctc:
                 continue
 
-            # 2) Deterministic acoustic onset recovery
-            if lag <= 0.65 or len(alignable) == 1:
-                w0.start = round(max(prev_end + 0.04, t_attack), 3)
-                if float(w0.end) < float(w0.start) + 0.12:  # type: ignore[arg-type]
-                    w0.end = round(float(w0.start) + 0.12, 3)  # type: ignore[arg-type]
-            else:
-                distribute_on_syllable_nuclei(
-                    alignable,
-                    max(prev_end + 0.04, t_attack),
-                    max(t_attack + 0.40, e_last),
-                    nuclei,
-                    active,
-                    frame_s,
+            # 2) Deterministic acoustic onset recovery: pull back ONLY word 1's onset so Qwen3's
+            # real acoustic word timestamps on words 2..N are NEVER overwritten with flat spacing.
+            new_w0_start = round(max(prev_end + 0.04, t_attack), 3)
+            w0.start = new_w0_start
+            if len(alignable) >= 2:
+                next_w_s = float(alignable[1].start)  # type: ignore[arg-type]
+                if float(w0.end) > next_w_s - 0.02:  # type: ignore[arg-type]
+                    w0.end = round(max(new_w0_start + 0.08, next_w_s - 0.02), 3)
+            if float(w0.end) < new_w0_start + 0.12:  # type: ignore[arg-type]
+                lim_e = (
+                    float(alignable[1].start) - 0.02  # type: ignore[arg-type]
+                    if len(alignable) >= 2
+                    else e_last
                 )
+                w0.end = round(max(new_w0_start + 0.08, min(lim_e, new_w0_start + 0.24)), 3)
+            w0.confidence = max(float(w0.confidence or 0.0), 0.70)
 
     @staticmethod
     def _recover_anchored_melisma_starts(

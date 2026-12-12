@@ -293,6 +293,176 @@ def line_prosody_penalty(
     )
 
 
+def flat_fallback_reason(line: Line) -> str | None:
+    """Detect lexical bars whose words were never acoustically aligned (or got overwritten by flat
+    linear/syllable interpolation: `conf=0.0`, uniform `conf<=0.35`, or metronome syllable rate).
+    """
+    from deepcuts.stages.align.matching import expand_rhythmic_word
+
+    ws = [
+        w
+        for w in line.words
+        if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+    ]
+    if len(ws) < 3:
+        return None
+    if all(is_nonlexical_word(w.text) for w in ws) or any(
+        len(expand_rhythmic_word(w.text)) >= 3 for w in ws
+    ):
+        return None
+
+    confs = [float(w.confidence) for w in ws if w.confidence is not None]
+    if len(confs) == len(ws) and max(confs) == 0.0:
+        return "unaligned bar fell back to linear character interpolation (conf=0.00)"
+    if (
+        len(ws) >= 4
+        and len(confs) == len(ws)
+        and max(confs) <= 0.36
+        and (max(confs) - min(confs)) <= 0.01
+    ):
+        return f"bar fell back to uniform syllable interpolation (conf={confs[0]:.2f})"
+
+    rates = [
+        (float(w.end) - float(w.start)) / max(1, estimate_syllables(w.text))  # type: ignore[arg-type]
+        for w in ws
+    ]
+    mean_r = sum(rates) / len(rates)
+    cv = (max(rates) - min(rates)) / max(1e-6, mean_r)
+    if (len(ws) >= 5 and cv < 0.12) or (len(ws) == 4 and cv < 0.09):
+        return f"flat uniform syllable spacing across {len(ws)} words (spread={cv:.3f})"
+    return None
+
+
+def bar_defect_score(
+    line: Line,
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    *,
+    loud_floor: float | None = None,
+    breath_floor: float | None = None,
+) -> float:
+    """Unified per-bar defect penalty (`0.0` = healthy) for the monotonic post-processing ratchet."""
+    from deepcuts.stages.align.singability import is_alignable
+
+    al = [w for w in line.words if is_alignable(w.text) and not w.text.lstrip().startswith("(")]
+    if not al:
+        return 0.0
+    untimed = sum(1 for w in al if not w.timed)
+    if untimed:
+        return 50.0 * untimed
+
+    ws = [w for w in al if w.start is not None and w.end is not None]
+    score = 0.0
+    prev_e = -1e9
+    for w in ws:
+        s, e = float(w.start), float(w.end)  # type: ignore[arg-type]
+        if s < prev_e - 1e-3 or e < s + 0.038:
+            score += 30.0
+        if e - s > 6.05:
+            score += 20.0
+        prev_e = max(prev_e, e)
+
+    eff_gap = 8.0 if all(is_nonlexical_word(w.text) for w in ws) else 4.0
+    if any(float(b.start) - float(a.end) > eff_gap for a, b in zip(ws, ws[1:], strict=False)):  # type: ignore[arg-type]
+        score += 25.0
+
+    if len(ws) >= 3:
+        span = max(1e-3, float(ws[-1].end) - float(ws[0].start))  # type: ignore[arg-type]
+        med_d = statistics.median(float(w.end) - float(w.start) for w in ws)  # type: ignore[arg-type]
+        if (len(ws) / span) > 6.5 or med_d < 0.10 - 1e-6:
+            score += 25.0
+
+    if flat_fallback_reason(line) is not None:
+        score += 22.0
+
+    for code, detail in line_prosody_defects(
+        ws, active, levels_db, frame_s, loud_floor=loud_floor, breath_floor=breath_floor
+    ):
+        if code == "intra_voiced_hole":
+            m_l = re.search(r"\((\d+(?:\.\d+)?)s loud singing\)", detail)
+            score += 15.0 if (m_l and float(m_l.group(1)) >= 1.0) else 3.5
+        elif code == "quiet_tail_word":
+            score += 3.0
+        elif code == "melisma_steal":
+            score += 2.5
+        else:
+            score += 2.0
+    return score
+
+
+def ratchet_bar_edits(
+    snapshot: list[Line],
+    current: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    stage_name: str = "",
+) -> list[Line]:
+    """Monotonic per-bar A/B quality ratchet: reject any post-processor mutation on bar `i` that
+    worsens `bar_defect_score` (e.g. replacing real word timings with flat spacing or chopping
+    >=0.65s of loud singing) whenever reverting bar `i` preserves strict inter-bar monotonicity.
+    """
+    if len(snapshot) != len(current) or not current:
+        return [ln.model_copy(deep=True) for ln in current]
+    n = min(len(active), len(levels_db))
+    lf, bf = vocal_floors(levels_db[:n]) if (levels_db and n > 0) else (-28.0, -35.5)
+
+    def _loud_cov(ln: Line) -> float:
+        if n == 0 or frame_s <= 0 or ln.start is None or ln.end is None:
+            return 0.0
+        fa = max(0, int(float(ln.start) / frame_s))
+        fb = min(n, int(round(float(ln.end) / frame_s)))
+        return sum(1 for f in range(fa, fb) if levels_db[f] >= lf) * frame_s
+
+    for i in range(len(current)):
+        prev_ln = snapshot[i]
+        cur_ln = current[i]
+        if prev_ln.words == cur_ln.words:
+            continue
+        if all(is_nonlexical_word(w.text) for w in cur_ln.words if w.text.strip()):
+            continue  # non-lexical breath/anchor layout owns pure vocalization bars
+        pen_before = bar_defect_score(
+            prev_ln, active, levels_db, frame_s, loud_floor=lf, breath_floor=bf
+        )
+        pen_after = bar_defect_score(
+            cur_ln, active, levels_db, frame_s, loud_floor=lf, breath_floor=bf
+        )
+        cov_delta = _loud_cov(cur_ln) - _loud_cov(prev_ln)
+        # Credit genuine vocal-onset / pre-breath cutoff recovery; penalize chopping loud singing
+        eff_after = (
+            pen_after - (4.0 if cov_delta >= 0.55 else 0.0) + (8.0 if cov_delta <= -0.65 else 0.0)
+        )
+        if eff_after > pen_before + 0.15:
+            # Verify reverting bar `i` will not overlap bar `i-1` or `i+1`
+            left_lim = (
+                float(current[i - 1].end) if (i > 0 and current[i - 1].end is not None) else -1e9
+            )
+            right_lim = (
+                float(current[i + 1].start)
+                if (i + 1 < len(current) and current[i + 1].start is not None)
+                else 1e9
+            )
+            if (
+                prev_ln.start is not None
+                and prev_ln.end is not None
+                and float(prev_ln.start) >= left_lim - 1e-3
+                and float(prev_ln.end) <= right_lim + 1e-3
+            ):
+                log.info(
+                    "ratchet rejected %s regression on L%02d (score %.1f -> %.1f, Δcov=%+.2fs): %s",
+                    stage_name or "stage",
+                    i + 1,
+                    pen_before,
+                    eff_after,
+                    cov_delta,
+                    cur_ln.text,
+                )
+                current[i] = prev_ln.model_copy(deep=True)
+
+    return [ln.model_copy(deep=True) for ln in current]
+
+
 def parallel_line_groups(
     lines: list[Line],
 ) -> dict[tuple[str, ...], list[tuple[int, int, list[Word]]]]:
@@ -1018,9 +1188,10 @@ def enforce_acoustic_bar_invariants(
         defects = line_prosody_defects(
             ws, energy_active, levels_db, frame_s, loud_floor=loud_floor, breath_floor=breath_floor
         )
-        if any(code == "intra_voiced_hole" for code, _ in defects) and not all(
-            is_nonlexical_word(w.text) for w in ws
-        ):
+        if (
+            any(code == "intra_voiced_hole" for code, _ in defects)
+            or flat_fallback_reason(ln) is not None
+        ) and not all(is_nonlexical_word(w.text) for w in ws):
             lo_lim, hi_lim = _bounds_around(li)
             w0 = max(lo_lim, float(ws[0].start))  # type: ignore[arg-type]
             w1 = min(hi_lim, float(ws[-1].end))  # type: ignore[arg-type]

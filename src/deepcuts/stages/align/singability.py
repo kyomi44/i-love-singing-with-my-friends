@@ -256,6 +256,8 @@ def repair_pileups(
     duration: float | None = None,
     realign_fn: RepairCallback | None = None,
     line_bounds: list[tuple[float, float]] | None = None,
+    levels_db: list[float] | None = None,
+    onset_strength: list[float] | None = None,
 ) -> int:
     """Detect and repair collapsed/piled-up words and frozen-neighbor spans in place.
 
@@ -520,9 +522,22 @@ def repair_pileups(
                     ctc_ok = True
 
         if not ctc_ok:
-            distribute_on_syllable_nuclei(
-                span_words, lo, hi, active, nuclei, frame_s, confidence=0.30
-            )
+            if levels_db:
+                from deepcuts.stages.align.prosody import realign_words_with_prosody
+
+                realign_words_with_prosody(
+                    span_words,
+                    lo,
+                    hi,
+                    active,
+                    levels_db,
+                    onset_strength or [],
+                    frame_s,
+                )
+            else:
+                distribute_on_syllable_nuclei(
+                    span_words, lo, hi, active, nuclei, frame_s, confidence=0.30
+                )
         repaired += 1
         log.info(
             "repaired %d collapsed/frozen word(s) in %.2f-%.2fs via %s",

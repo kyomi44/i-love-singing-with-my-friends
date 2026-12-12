@@ -51,6 +51,7 @@ class HealthIssue:
         "relative_squash",
         "parallel_bar_mismatch",
         "crop_wer_mismatch",
+        "flat_fallback_bar",
     ]
     line_idx: int  # 0-based
     detail: str
@@ -266,6 +267,14 @@ def check_alignment(
                         f"{len(timed)} words in {span:.2f}s ({wps:.1f} w/s, median {med_dur * 1000:.0f}ms)",
                     )
                 )
+
+        # Flat / unaligned fallback bar: linear character interpolation (conf=0.0) or robotic
+        # uniform syllable spacing (`conf <= 0.35` or syllable-rate spread < 0.12).
+        from deepcuts.stages.align.prosody import flat_fallback_reason
+
+        fb_reason = flat_fallback_reason(line)
+        if fb_reason is not None:
+            issues.append(HealthIssue("flat_fallback_bar", i, fb_reason, severity="error"))
 
     # Anchor drift: if >=6 lines carry consistent LRC anchors (>=55% and >=5 lines within 1.5s of
     # median shift), flag any line that jumped >4.0s away from its expected shifted anchor, and
