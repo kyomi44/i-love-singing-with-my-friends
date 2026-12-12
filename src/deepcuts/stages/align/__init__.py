@@ -47,8 +47,29 @@ def get_aligner(cfg: AlignConfig, device: str) -> Aligner:
     return CtcAligner(cfg, device)
 
 
+def _lead_gutted_by_backing(stems: StemSet) -> bool:
+    """True when the karaoke lead/backing splitter routed substantial vocal energy into
+    backing.wav (common on reverbed ballads, shoegaze, and group harmonies). Aligning on
+    a gutted lead.wav misses soft breathy onsets by 0.4-2.0s; fall back to full vocals.wav.
+    """
+    if not stems.lead or not stems.backing or not stems.backing.exists():
+        return False
+    try:
+        from deepcuts.evals import _mean_volume_db
+
+        lead_db = _mean_volume_db(stems.lead)
+        back_db = _mean_volume_db(stems.backing)
+        if lead_db is None or back_db is None:
+            return False
+        return back_db >= lead_db - 4.0 and back_db > -45.0
+    except Exception:
+        return False
+
+
 def alignment_stem(stems: StemSet, cfg: AlignConfig) -> Path:
-    return stems.lead if cfg.stem == "lead" and stems.lead else stems.vocals
+    if cfg.stem == "lead" and stems.lead and not _lead_gutted_by_backing(stems):
+        return stems.lead
+    return stems.vocals
 
 
 def run_alignment(meta: SongMeta, lyrics: Lyrics, stems: StemSet, cfg: Config) -> Alignment:
