@@ -193,6 +193,8 @@ class Pipeline:
                 model=self.cfg.lyrics.gemini_model,
                 api_key_env=self.cfg.lyrics.gemini_api_key_env,
                 bleed_spans_out=bleed_spans,
+                mix_wav=song.audio if song.audio.exists() else None,
+                instrumental_wav=stems.instrumental if stems.instrumental.exists() else None,
             )
         if bleed_spans != aln.non_vocal_spans:
             aln.non_vocal_spans = bleed_spans

@@ -709,8 +709,17 @@ class Qwen3Aligner:
         # Stage 3.5: Two-brain refinement — Qwen3 nailed each line's [start, end] (even across
         # melismas), while 20ms monotonic CTC refines intra-line word flow on non-melisma lines
         # (eliminating Qwen3's 80ms frame quantization) and repairs any remaining pileups.
+        from deepcuts.stages.align.prosody import vocal_floors as _vocal_floors
+
+        _lf = _vocal_floors(feats.levels_db)[0] if feats.levels_db else -28.0
+        # Inside already-grounded lyric bars, keep loud singing frames (>= loud_floor) active even
+        # when speech-trained Silero VAD / monophonic F0 drops out on raspy singing or fricatives,
+        # so neither `repair_pileups` nor `ctc._mask_silence` punches fake silence holes mid-phrase.
+        singing_active = [
+            a or (db >= _lf) for a, db in zip(feats.active, feats.levels_db, strict=False)
+        ] or feats.active
         nuclei = detect_syllable_nuclei(
-            feats.levels_db, feats.onset_strength, feats.active, feats.frame_s
+            feats.levels_db, feats.onset_strength, singing_active, feats.frame_s
         )
         per_line_chunks = use_anchored or (has_anchors and offset is not None)
         line_bounds = (
@@ -718,13 +727,13 @@ class Qwen3Aligner:
             if stanza_line_bounds is not None
             else ([(m.start, m.end) for m in matches] if per_line_chunks else None)
         )
-        ctc_repair = self._make_ctc_repair(audio, language, feats.active)
+        ctc_repair = self._make_ctc_repair(audio, language, singing_active)
         if per_line_chunks and offset is not None and line_bounds is not None:
             self._repair_anchor_invasions(
                 out,
                 float(offset),
                 line_bounds,
-                feats.active,
+                singing_active,
                 nuclei,
                 feats.frame_s,
                 ctc_repair=ctc_repair,
@@ -744,19 +753,19 @@ class Qwen3Aligner:
 
         self._refine_lines_with_ctc(
             out,
-            feats.active,
+            singing_active,
             feats.frame_s,
             ctc_repair,
             line_bounds=line_bounds,
             levels_db=feats.levels_db,
         )
         snap = ratchet_bar_edits(
-            snap, out, feats.active, feats.levels_db, feats.frame_s, "ctc_refine"
+            snap, out, singing_active, feats.levels_db, feats.frame_s, "ctc_refine"
         )
 
         repaired = repair_pileups(
             out,
-            feats.active,
+            singing_active,
             nuclei,
             feats.frame_s,
             duration=feats.duration,
@@ -800,7 +809,7 @@ class Qwen3Aligner:
         # breath-locked non-lexical layout, and parentheticals.
         fit_to_voicing(
             out,
-            feats.active,
+            singing_active,
             feats.f0_voiced,
             feats.frame_s,
             has_f0=feats.has_f0,
@@ -808,12 +817,12 @@ class Qwen3Aligner:
             onset_strength=feats.onset_strength,
         )
         snap = ratchet_bar_edits(
-            snap, out, feats.active, feats.levels_db, feats.frame_s, "fit_to_voicing"
+            snap, out, singing_active, feats.levels_db, feats.frame_s, "fit_to_voicing"
         )
 
         prosody_fixed = repair_prosody_and_cutoffs(
             out,
-            feats.active,
+            singing_active,
             feats.levels_db,
             feats.onset_strength,
             feats.frame_s,
@@ -822,11 +831,11 @@ class Qwen3Aligner:
         if prosody_fixed:
             log.info("prosody & chorus-prior repair fixed %d bar(s)", prosody_fixed)
             snap = ratchet_bar_edits(
-                snap, out, feats.active, feats.levels_db, feats.frame_s, "repair_prosody"
+                snap, out, singing_active, feats.levels_db, feats.frame_s, "repair_prosody"
             )
             fit_to_voicing(
                 out,
-                feats.active,
+                singing_active,
                 feats.f0_voiced,
                 feats.frame_s,
                 has_f0=feats.has_f0,
@@ -834,11 +843,11 @@ class Qwen3Aligner:
                 onset_strength=feats.onset_strength,
             )
             snap = ratchet_bar_edits(
-                snap, out, feats.active, feats.levels_db, feats.frame_s, "fit_to_voicing_2"
+                snap, out, singing_active, feats.levels_db, feats.frame_s, "fit_to_voicing_2"
             )
         align_nonlexical_lines_to_breaths(
             out,
-            feats.active,
+            singing_active,
             feats.levels_db,
             nuclei,
             feats.frame_s,
@@ -877,21 +886,21 @@ class Qwen3Aligner:
         snap_to_onsets(
             out,
             feats.onset_strength,
-            feats.active,
+            singing_active,
             feats.frame_s,
             max_shift=self.cfg.onset_snap_ms / 1000.0,
         )
         if self.cfg.legato_gap_close:
-            close_legato_gaps(out, feats.active, feats.frame_s)
+            close_legato_gaps(out, singing_active, feats.frame_s)
         snap_paren = [ln.model_copy(deep=True) for ln in out]
         enforce_acoustic_bar_invariants(
-            out, feats.active, feats.levels_db, feats.onset_strength, feats.frame_s
+            out, singing_active, feats.levels_db, feats.onset_strength, feats.frame_s
         )
         ratchet_bar_edits(
-            snap_paren, out, feats.active, feats.levels_db, feats.frame_s, "acoustic_invariants"
+            snap_paren, out, singing_active, feats.levels_db, feats.frame_s, "acoustic_invariants"
         )
         calibrate_confidence(
-            out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
+            out, matches, singing_active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
         )
         return out, offset
 
@@ -937,8 +946,13 @@ class Qwen3Aligner:
                 if lv
                 else 0.0
             )
-            if is_slow and qwen_pen == 0.0:
-                continue  # clean slow/melisma line: keep singing-trained Qwen3 timings
+            timed_cur = [w for w in alignable if w.timed]
+            max_interior_qwen = max(
+                (float(w.end) - float(w.start) for w in timed_cur[:-1]),  # type: ignore[arg-type]
+                default=0.0,
+            )
+            if is_slow and qwen_pen == 0.0 and max_interior_qwen < 1.35:
+                continue  # clean slow/melisma line with compact interior words: keep Qwen3
             prev_end = lines[i - 1].end if (i > 0 and lines[i - 1].end is not None) else 0.0
             next_start = (
                 lines[i + 1].start
@@ -966,7 +980,12 @@ class Qwen3Aligner:
                     (b.start - a.end for a, b in zip(timed_t, timed_t[1:], strict=False)),  # type: ignore[operator]
                     default=0.0,
                 )
-                if max_gap <= 0.9:
+                min_dur_t = min(
+                    (float(tw.end) - float(tw.start) for tw in timed_t),  # type: ignore[arg-type]
+                    default=0.0,
+                )
+                gap_cap = 0.25 if (is_slow and qwen_pen == 0.0) else 0.9
+                if max_gap <= gap_cap and (not is_slow or min_dur_t >= 0.12):
                     # Speech-trained CTC emits spiky 1-frame tokens and <blank> on held sung
                     # vowels; never let CTC chop Qwen3's phrase-final vowel sustain when active.
                     if timed_t and orig_last_end is not None and timed_t[-1].end < orig_last_end:  # type: ignore[operator]
@@ -978,7 +997,9 @@ class Qwen3Aligner:
                         ctc_pen = line_prosody_penalty(
                             trial, active, lv, frame_s, loud_floor=lf, breath_floor=bf
                         )
-                        if is_slow and ctc_pen >= qwen_pen:
+                        if is_slow and qwen_pen == 0.0 and ctc_pen > 0.0:
+                            continue
+                        if is_slow and qwen_pen > 0.0 and ctc_pen >= qwen_pen:
                             continue
                         if not is_slow and ctc_pen > qwen_pen:
                             continue

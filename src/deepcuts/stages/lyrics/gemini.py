@@ -403,6 +403,35 @@ def _expand_long_nonlexical_text(txt: str, span_s: float) -> str:
     return ", ".join(out)
 
 
+def compute_window_stem_sbr(
+    vocals_wav: Path,
+    instrumental_wav: Path | None,
+    t0: float,
+    t1: float,
+) -> tuple[float, float]:
+    """Compute `(median_sbr_db, p90_sbr_db)` where `SBR = vocals_db - instrumental_db` over `[t0, t1]`.
+
+    Real unaccompanied or foreground singing has `p90_sbr_db > 0 dB` (often `+3` to `+45 dB`),
+    whereas Roformer synth/guitar bleed leaking from a loud instrumental pad has strongly negative
+    SBR (`median <= -8 dB`, `p90 <= -2.5 dB`).
+    """
+    if instrumental_wav is None or not instrumental_wav.exists():
+        return 10.0, 15.0
+    from deepcuts.stages.align.islands import extract_vocal_features
+
+    fv = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
+    fi = extract_vocal_features(instrumental_wav, use_vad=False, use_f0=False)
+    n = min(len(fv.levels_db), len(fi.levels_db))
+    a = max(0, int(t0 / fv.frame_s))
+    b = min(n, max(a + 1, int(round(t1 / fv.frame_s))))
+    if b <= a:
+        return 0.0, 0.0
+    sbr = sorted(fv.levels_db[f] - fi.levels_db[f] for f in range(a, b))
+    med = sbr[len(sbr) // 2]
+    p90 = sbr[min(len(sbr) - 1, int(0.9 * len(sbr)))]
+    return round(float(med), 1), round(float(p90), 1)
+
+
 def fill_uncovered_vocal_spans(
     vocals_wav: Path,
     meta: SongMeta,
@@ -413,16 +442,19 @@ def fill_uncovered_vocal_spans(
     api_key_env: str = "GEMINI_API_KEY",
     timeout: float = 120.0,
     bleed_spans_out: list[tuple[float, float]] | None = None,
+    mix_wav: Path | None = None,
+    instrumental_wav: Path | None = None,
 ) -> tuple[str, int]:
-    """Second-pass targeted Gemini check over uncovered loud vocal islands.
+    """Second-pass Dual-Clip (`Full Mix` + `Vocal Stem`) + Cross-Stem `SBR` Gemini check over
+    uncovered vocal-stem islands.
 
-    `uncovered_windows` is a list of `(t0, t1, prev_line_text, next_line_text)`.
-    Sends all cropped clips in a single structured-JSON Gemini call, inserts any genuinely sung
-    words, ad-libs, or vocalizations ('Ooh, ooh', 'Ah, ah', missing verses) into the LRC, and
-    records any verified non-vocal stem bleed (applause, harmonica/instrument bleed) into
-    `bleed_spans_out` when provided. Returns `(updated_lrc, added_line_count)`.
+    Passing both the original full mix clip and the isolated vocal stem clip prevents formant-shaped
+    Roformer synth/guitar bleed from fooling the audio model into hallucinating ghostly 'Mmm'/'Ah'
+    hums when no lead singer is present.
     """
     import json as _json
+
+    from deepcuts.stages.align.matching import is_nonlexical_word
 
     if not uncovered_windows:
         return current_lrc, 0
@@ -430,42 +462,68 @@ def fill_uncovered_vocal_spans(
     if not api_key:
         return current_lrc, 0
 
+    has_mix = mix_wav is not None and mix_wav.exists()
     parts: list[dict] = [
         {
             "text": (
-                f"You are auditing {len(uncovered_windows)} unaligned vocal clip(s) from the "
-                f"isolated vocal stem of {meta.artist} — {meta.title} (language: {meta.language}).\n"
-                "For each clip, listen carefully and classify `kind` as either:\n"
-                "- `\"sung\"`: human singing, humming, ad-libs, or sustained vocalizations ('Oh', 'Ooh', 'Ah', 'Mmm', 'Yeah', or missed lyrics).\n"
-                '- `"bleed"`: ONLY instrumental bleed (harmonica, guitar, synth, sax, piano), audience applause/cheering, room noise, or unvoiced breath with ZERO singing.\n'
+                f"You are auditing {len(uncovered_windows)} unaligned audio window(s) from "
+                f"{meta.artist} — {meta.title} (language: {meta.language}) to decide whether karaoke lyrics "
+                "should be displayed.\n"
+                + (
+                    "For each window, you receive PAIR (A = FULL ORIGINAL MIX, B = SEPARATED VOCAL STEM) plus "
+                    "measured Vocal-minus-Instrumental Stem Ratio (`SBR`).\n"
+                    "CRITICAL WARNING: Vocal stem separators (Roformer) pass human formant bands (300Hz-3.5kHz), "
+                    "so shoegaze synths, plucked synth leads, fuzz guitars, or ambient textures leaking into B "
+                    "often sound deceptively like ghostly 'Mmm' or 'Aaah' humming if you only listen to B! "
+                    "Always listen to A (FULL MIX) first, then B (VOCAL STEM).\n"
+                    if has_mix
+                    else ""
+                )
+                + "Classify `kind` for each window as either:\n"
+                '- `"sung"`: A real foreground human lead singer is clearly singing words or a deliberate lead vocal melody/ad-lib that a karaoke singer sings along to.\n'
+                '- `"bleed"`: Instrumental synth/guitar/organ bleed, room/crowd applause, unvoiced breath, OR an indistinct ambient background pad/texture with NO foreground human lead vocal.\n'
                 "Rules:\n"
                 "1. For `sung` clips, provide every distinct sung phrase with `offset_s` and `end_s` in seconds from the START of that clip (`0.0` .. clip duration).\n"
-                "2. Do NOT repeat `prev_line` or `next_line` if you only hear a <=0.3s tail/pickup at the clip edge; DO transcribe it if the singer genuinely sings a full phrase or sustained vocalization inside the clip.\n"
+                "2. Do NOT repeat `prev_line` or `next_line` if you only hear a <=0.3s tail/pickup at the clip edge.\n"
                 '3. For `bleed` clips, return `"kind": "bleed", "lines": []`.\n'
                 '4. Return strict JSON: `{"clips": [{"id": 1, "kind": "sung", "lines": [{"offset_s": 0.1, "end_s": 6.4, "text": "..."}]}]}`.'
             )
         }
     ]
 
-    clip_meta: list[tuple[int, float, float, float, float, str, str]] = []
+    clip_meta: list[tuple[int, float, float, float, float, str, str, float, float]] = []
     for idx, (t0, t1, prev_txt, nxt_txt) in enumerate(uncovered_windows, start=1):
         c0 = max(0.0, t0 - 0.15)
         c1 = max(c0 + 0.5, t1 + 0.15)
-        mp3 = _encode_clip_mp3(vocals_wav, c0, c1)
-        clip_meta.append((idx, t0, t1, c0, c1, prev_txt, nxt_txt))
+        sbr_med, sbr_p90 = compute_window_stem_sbr(vocals_wav, instrumental_wav, t0, t1)
+        vox_mp3 = _encode_clip_mp3(vocals_wav, c0, c1)
+        clip_meta.append((idx, t0, t1, c0, c1, prev_txt, nxt_txt, sbr_med, sbr_p90))
         parts.append(
             {
                 "text": (
-                    f"\n--- CLIP {idx} (duration {c1 - c0:.2f}s; song time {c0:.1f}s–{c1:.1f}s; "
+                    f"\n--- WINDOW {idx} (duration {c1 - c0:.2f}s; song time {c0:.1f}s–{c1:.1f}s; "
+                    f"vox-inst SBR median={sbr_med:+.1f}dB, p90={sbr_p90:+.1f}dB; "
                     f"prev_line={prev_txt!r}; next_line={nxt_txt!r}) ---"
                 )
             }
         )
+        if has_mix and mix_wav is not None:
+            mix_mp3 = _encode_clip_mp3(mix_wav, c0, c1)
+            parts.append({"text": f"WINDOW {idx}A — FULL ORIGINAL MIX:"})
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": "audio/mpeg",
+                        "data": base64.b64encode(mix_mp3).decode("ascii"),
+                    }
+                }
+            )
+            parts.append({"text": f"WINDOW {idx}B — SEPARATED VOCAL STEM:"})
         parts.append(
             {
                 "inline_data": {
                     "mime_type": "audio/mpeg",
-                    "data": base64.b64encode(mp3).decode("ascii"),
+                    "data": base64.b64encode(vox_mp3).decode("ascii"),
                 }
             }
         )
@@ -507,16 +565,17 @@ def fill_uncovered_vocal_spans(
         return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
     added = 0
-    for cid, raw_t0, raw_t1, c0, c1, prev_txt, nxt_txt in clip_meta:
+    for cid, raw_t0, raw_t1, c0, c1, prev_txt, nxt_txt, sbr_med, sbr_p90 in clip_meta:
         dur = c1 - c0
         c_obj = clips_map.get(cid, {})
         kind = str(c_obj.get("kind", "sung")).lower()
         c_lines = c_obj.get("lines", []) or []
-        if kind == "bleed" or not c_lines:
-            if kind == "bleed" and bleed_spans_out is not None:
+        if kind in ("bleed", "stem_bleed_or_pad") or not c_lines:
+            if kind in ("bleed", "stem_bleed_or_pad") and bleed_spans_out is not None:
                 bleed_spans_out.append((round(raw_t0, 2), round(raw_t1, 2)))
             continue
         clip_added = 0
+        saw_bleed_hum = False
         for item in c_lines:
             txt = str(item.get("text", "")).strip()
             txt = re.sub(r"^\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s*", "", txt).strip()
@@ -527,7 +586,17 @@ def fill_uncovered_vocal_spans(
                 "[INSTRUMENTAL]",
                 "BLEED",
                 "CROWD_OR_BLEED",
+                "STEM_BLEED_OR_PAD",
             ):
+                continue
+            # Physical SBR veto: if instrumental is >=3.0 dB louder at p90 and >=8.5 dB louder at
+            # median, a pure non-lexical hum ('Mmm'/'Ah') is formant-shaped instrumental bleed.
+            if (
+                sbr_p90 <= -3.0
+                and sbr_med <= -8.5
+                and all(is_nonlexical_word(w) for w in txt.split())
+            ):
+                saw_bleed_hum = True
                 continue
             off = max(0.0, min(dur - 0.1, float(item.get("offset_s", 0.0))))
             end_off = max(off + 0.4, min(dur, float(item.get("end_s", dur))))
@@ -545,7 +614,11 @@ def fill_uncovered_vocal_spans(
             entries.append((round(abs_t, 2), txt))
             added += 1
             clip_added += 1
-        if clip_added == 0 and bleed_spans_out is not None and kind == "bleed":
+        if (
+            clip_added == 0
+            and bleed_spans_out is not None
+            and (kind in ("bleed", "stem_bleed_or_pad") or saw_bleed_hum)
+        ):
             bleed_spans_out.append((round(raw_t0, 2), round(raw_t1, 2)))
 
     if added == 0:

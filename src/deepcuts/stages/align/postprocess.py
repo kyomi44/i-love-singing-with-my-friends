@@ -76,7 +76,9 @@ def fill_missing(lines: list[Line]) -> list[Line]:
     return lines
 
 
-def clamp_long_words(lines: list[Line], max_dur: float) -> list[Line]:
+def clamp_long_words(
+    lines: list[Line], max_dur: float, *, max_final_dur: float | None = None
+) -> list[Line]:
     """A line's first word tends to swallow leading silence; later words swallow trailing.
 
     Also caps line-initial short words (<=2 syllables) when followed by another word on the same
@@ -101,12 +103,18 @@ def clamp_long_words(lines: list[Line], max_dur: float) -> list[Line]:
             ):
                 cap = 0.85 if len(alpha) <= 2 else 1.20
                 w0.start = w0.end - cap  # type: ignore[operator]
+        n_words = len(line.words)
         for k, w in enumerate(line.words):
-            if w.timed and w.end - w.start > max_dur:  # type: ignore[operator]
+            eff_max = (
+                max_final_dur
+                if (max_final_dur is not None and n_words >= 3 and k == n_words - 1)
+                else max_dur
+            )
+            if w.timed and w.end - w.start > eff_max:  # type: ignore[operator]
                 if k == 0:
-                    w.start = w.end - max_dur  # type: ignore[operator]
+                    w.start = w.end - eff_max  # type: ignore[operator]
                 else:
-                    w.end = w.start + max_dur  # type: ignore[operator]
+                    w.end = w.start + eff_max  # type: ignore[operator]
     return lines
 
 
@@ -184,7 +192,7 @@ def _round(lines: list[Line]) -> list[Line]:
 
 def finalize(lines: list[Line], cfg: AlignConfig) -> list[Line]:
     lines = fill_missing(lines)
-    lines = clamp_long_words(lines, cfg.max_word_dur)
+    lines = clamp_long_words(lines, cfg.max_word_dur, max_final_dur=max(cfg.max_word_dur, 10.0))
     lines = enforce_monotonic(lines, cfg.min_word_dur)
     lines = close_gaps(lines, cfg.gap_close)
     return _round(lines)

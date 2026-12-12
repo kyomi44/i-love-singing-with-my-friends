@@ -228,8 +228,8 @@ def line_prosody_defects(
             )
             if (
                 (min_content <= 0.24 and wd >= 1.25)
-                or (not is_singable_pronoun and wd >= 1.15)
-                or (len(ws) >= 5 and bloated_fns >= 2)
+                or (not is_singable_pronoun and wd >= 1.15 and durs[-1] < 2.20)
+                or (len(ws) >= 5 and bloated_fns >= 2 and durs[-1] < 2.20)
             ):
                 defects.append(
                     (
@@ -355,11 +355,12 @@ def bar_defect_score(
     ws = [w for w in al if w.start is not None and w.end is not None]
     score = 0.0
     prev_e = -1e9
-    for w in ws:
+    for k_w, w in enumerate(ws):
         s, e = float(w.start), float(w.end)  # type: ignore[arg-type]
         if s < prev_e - 1e-3 or e < s + 0.038:
             score += 30.0
-        if e - s > 6.05:
+        cap_w = 10.05 if (len(ws) >= 2 and k_w == len(ws) - 1) else 6.05
+        if e - s > cap_w:
             score += 20.0
         prev_e = max(prev_e, e)
 
@@ -676,10 +677,6 @@ def realign_words_with_prosody(
         tot = sum(prior_weights)
         targets = [active_dur * (pw / tot) for pw in prior_weights]
     else:
-        # Prosodic singing allocation:
-        #   - Non-final unstressed 1-syllable function words get compact duration (<=0.42s).
-        #   - Content words scale with syllable count, and excess sustained singing in slow ballad
-        #     bars routes preferentially to the phrase-final word (and comma-delimited cadences).
         base: list[float] = []
         caps: list[float] = []
         flex: list[float] = []
@@ -1003,9 +1000,10 @@ def repair_prosody_and_cutoffs(
         elif line_prior is not None and len(line_prior) != len(ws):
             line_prior = None
 
-        # Try CTC first ONLY if we changed the window (e.g. cutoff extension) and have no chorus prior
+        # Always try real 20ms phonetic CTC alignment first before falling back to heuristic
+        # syllable prosody whenever no empirical parallel-chorus sibling prior overrides it.
         used_ctc = False
-        if ctc_repair is not None and li in target_windows and line_prior is None:
+        if ctc_repair is not None and line_prior is None:
             trial = [w.model_copy(deep=True) for w in ws]
             for tw in trial:
                 tw.start = tw.end = tw.confidence = None
@@ -1200,6 +1198,105 @@ def enforce_acoustic_bar_invariants(
             )
             touched += 1
 
+    # 1b. Acoustic breath-valley repair for `orphan_lead_word` (line `li`'s first word snapped onto
+    # `lines[li-1]`'s trailing vowel across an inter-line breath pause, leaving a >=0.50s dead gap
+    # before word 2 or a <=0.14s word 1 + >=1.35s stretched word 2).
+    for li in range(1, len(lines)):
+        prev_ws = [
+            w
+            for w in lines[li - 1].words
+            if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+        ]
+        cur_ws = [
+            w
+            for w in lines[li].words
+            if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+        ]
+        if not prev_ws or len(cur_ws) < 2:
+            continue
+        w0, w1 = cur_ws[0], cur_ws[1]
+        prev_e = float(prev_ws[-1].end)  # type: ignore[arg-type]
+        s0, e0 = float(w0.start), float(w0.end)  # type: ignore[arg-type]
+        s1, e1 = float(w1.start), float(w1.end)  # type: ignore[arg-type]
+        lead_gap = s0 - prev_e
+        mid_gap = s1 - e0
+        w0_dur = e0 - s0
+        w1_dur = e1 - s1
+        if lead_gap > 0.06:
+            continue
+
+        if mid_gap >= 0.50:
+            # Word 1 snapped onto prev line tail with an explicit gap [e0, s1] before word 2.
+            fa = max(0, int((s0 + 0.04) / frame_s))
+            fb = min(n, int((s1 - 0.04) / frame_s))
+            if fb > fa + 2:
+                val_f = min(range(fa, fb), key=lambda f: levels_db[f])
+                t_val = val_f * frame_s
+                # Let prev line's final word hold up to the last voiced frame before the breath valley
+                pre_voiced = [
+                    f
+                    for f in range(max(0, int(prev_e / frame_s)), val_f)
+                    if levels_db[f] >= breath_floor
+                ]
+                if pre_voiced:
+                    prev_ws[-1].end = round(min(t_val - 0.04, (pre_voiced[-1] + 1) * frame_s), 3)
+                # Seat w0 onto the post-valley vocal onset right before s1
+                post_voiced = [
+                    f
+                    for f in range(val_f + 1, min(n, int(s1 / frame_s)))
+                    if levels_db[f] >= breath_floor
+                ]
+                new_s0 = (
+                    max(float(prev_ws[-1].end) + 0.08, post_voiced[0] * frame_s)  # type: ignore[arg-type]
+                    if post_voiced
+                    else max(float(prev_ws[-1].end) + 0.08, s1 - min(0.38, max(0.18, w0_dur)))  # type: ignore[arg-type]
+                )
+                new_s0 = max(new_s0, s1 - 0.52)
+                new_s0 = min(new_s0, s1 - 0.12)
+                w0.start = round(new_s0, 3)
+                w0.end = round(s1 - 0.02, 3)
+                touched += 1
+        elif w0_dur <= 0.14 and w1_dur >= 1.35 and mid_gap <= 0.05:
+            # Word 1 crushed (<=0.14s) onto prev line while word 2 stretched across the breath dip.
+            fa = max(0, int((s0 + 0.12) / frame_s))
+            fb = min(n, int((e1 - 0.22) / frame_s))
+            if fb > fa + 3:
+                val_f = min(range(fa, fb), key=lambda f: levels_db[f])
+                t_val = val_f * frame_s
+                cand_prev_end = prev_e
+                pre_voiced = [
+                    f
+                    for f in range(max(0, int(float(prev_ws[0].start) / frame_s)), val_f)  # type: ignore[arg-type]
+                    if levels_db[f] >= breath_floor
+                ]
+                if pre_voiced and t_val > prev_e + 0.25:
+                    cand_prev_end = round(min(t_val - 0.05, (pre_voiced[-1] + 1) * frame_s), 3)
+                post_voiced = [f for f in range(val_f + 1, fb) if levels_db[f] >= breath_floor]
+                new_s0 = (
+                    max(cand_prev_end + 0.08, post_voiced[0] * frame_s)
+                    if post_voiced
+                    else max(cand_prev_end + 0.08, t_val + 0.10)
+                )
+                if new_s0 < e1 - 0.28:
+                    if cand_prev_end > prev_e:
+                        if len(prev_ws) >= 2:
+                            realign_words_with_prosody(
+                                prev_ws,
+                                float(prev_ws[0].start),  # type: ignore[arg-type]
+                                cand_prev_end,
+                                energy_active,
+                                levels_db,
+                                onset_strength,
+                                frame_s,
+                            )
+                        else:
+                            prev_ws[-1].end = cand_prev_end
+                    w0.start = round(max(float(prev_ws[-1].end) + 0.04, new_s0), 3)  # type: ignore[arg-type]
+                    w0_span = min(0.32, (e1 - float(w0.start)) * 0.35)
+                    w0.end = round(float(w0.start) + max(0.12, w0_span), 3)
+                    w1.start = round(float(w0.end) + 0.02, 3)
+                    touched += 1
+
     # 2. Fix extreme anchor_drift (>6.5s error)
     aln_issues = check_alignment(lines)
     anchored = [
@@ -1244,16 +1341,11 @@ def enforce_acoustic_bar_invariants(
             lo_lim, hi_lim = _bounds_around(li)
             new_end = min(hi_lim, tail_end)
             if new_end > float(ws[-1].end) + 0.20:  # type: ignore[arg-type]
-                if len(ws) == 1:
-                    ws[0].end = round(new_end, 3)
-                else:
-                    w0 = max(lo_lim, float(ws[0].start))  # type: ignore[arg-type]
-                    realign_words_with_prosody(
-                        ws, w0, new_end, energy_active, levels_db, onset_strength, frame_s
-                    )
-                    if float(ws[-1].end) < new_end - 0.06:  # type: ignore[arg-type]
-                        ws[-1].end = round(new_end, 3)
-                touched += 1
+                max_hold = 9.95 if len(ws) >= 2 else 5.95
+                capped_end = min(new_end, float(ws[-1].start) + max_hold)  # type: ignore[arg-type]
+                if capped_end > float(ws[-1].end) + 0.15:  # type: ignore[arg-type]
+                    ws[-1].end = round(capped_end, 3)
+                    touched += 1
 
         onset_errs = [
             x
@@ -1275,22 +1367,15 @@ def enforce_acoustic_bar_invariants(
             m_post = re.search(r"\((\d+(?:\.\d+)?)s vs (\d+(?:\.\d+)?)s\)", iss.detail)
             if m_post:
                 t_att = max(lo_lim, float(m_post.group(1)))
-                if cur_s - t_att >= 0.20 and cur_s - t_att <= 4.5:
-                    if len(ws) == 1 or cur_s - t_att <= 0.85:
-                        ws[0].start = round(t_att, 3)
-                        if len(ws) == 1 and float(ws[0].end) - t_att > 5.95:  # type: ignore[arg-type]
-                            ws[0].end = round(t_att + 5.95, 3)
-                    else:
-                        realign_words_with_prosody(
-                            ws,
-                            t_att,
-                            max(t_att + 0.5, cur_e),
-                            energy_active,
-                            levels_db,
-                            onset_strength,
-                            frame_s,
+                if 0.20 <= (cur_s - t_att) <= 4.5:
+                    ws[0].start = round(t_att, 3)
+                    if float(ws[0].end) - t_att > 5.95:  # type: ignore[arg-type]
+                        lim_w0 = (
+                            min(float(ws[1].start) - 0.03, t_att + 5.95)  # type: ignore[arg-type]
+                            if len(ws) >= 2
+                            else t_att + 5.95
                         )
-                        ws[0].start = round(min(float(ws[0].start), t_att + 0.06), 3)  # type: ignore[arg-type]
+                        ws[0].end = round(max(t_att + 0.12, lim_w0), 3)
                     touched += 1
                 continue
 
@@ -1306,22 +1391,20 @@ def enforce_acoustic_bar_invariants(
                     if g1 > g0 + 2:
                         tf = min(range(g0, g1), key=lambda f: levels_db[f])
                         tt = round(tf * frame_s, 3)
-                        prev_ws[-1].end = max(float(prev_ws[-1].end), min(cur_s - 0.08, tt))  # type: ignore[arg-type]
+                        prev_ws[-1].end = min(
+                            float(prev_ws[-1].start) + 5.95,  # type: ignore[arg-type]
+                            max(float(prev_ws[-1].end), min(cur_s - 0.08, tt)),  # type: ignore[arg-type]
+                        )
                         new_s = round(min(cur_s, float(prev_ws[-1].end) + 0.06), 3)
                         if cur_s - new_s >= 0.18:
-                            if len(ws) == 1 or cur_s - new_s <= 0.85:
-                                ws[0].start = new_s
-                            else:
-                                realign_words_with_prosody(
-                                    ws,
-                                    new_s,
-                                    max(new_s + 0.5, cur_e),
-                                    energy_active,
-                                    levels_db,
-                                    onset_strength,
-                                    frame_s,
+                            ws[0].start = new_s
+                            if float(ws[0].end) - new_s > 5.95:  # type: ignore[arg-type]
+                                lim_w0 = (
+                                    min(float(ws[1].start) - 0.03, new_s + 5.95)  # type: ignore[arg-type]
+                                    if len(ws) >= 2
+                                    else new_s + 5.95
                                 )
-                                ws[0].start = min(float(ws[0].start), round(new_s + 0.06, 3))  # type: ignore[arg-type]
+                                ws[0].end = round(max(new_s + 0.12, lim_w0), 3)
                         touched += 1
 
     return touched

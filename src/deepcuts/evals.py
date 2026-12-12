@@ -182,21 +182,16 @@ def check_alignment(
         if not timed:
             continue
 
-        # Orphan lead word: line's first word snapped onto previous line's tail (gap <= 50ms)
-        # leaving either a >=0.7s dead gap before word 2 or a low-conf stretched word 2.
+        # Orphan lead word: line's first word snapped onto previous line's tail (gap <= 60ms)
+        # leaving either a >=0.55s dead gap before word 2 or a crushed word 1 + stretched word 2.
         if prev_line_end is not None and len(timed) >= 2:
             w0, w1 = timed[0], timed[1]
             lead_gap = float(w0.start) - prev_line_end  # type: ignore[arg-type]
             mid_gap = float(w1.start) - float(w0.end)  # type: ignore[arg-type]
             w0_dur = float(w0.end) - float(w0.start)  # type: ignore[arg-type]
             w1_dur = float(w1.end) - float(w1.start)  # type: ignore[arg-type]
-            if lead_gap <= 0.05 and (
-                mid_gap >= 0.70
-                or (
-                    w0_dur <= 0.14
-                    and w1_dur >= 1.40
-                    and (w1.confidence is None or w1.confidence < 0.25)
-                )
+            if lead_gap <= 0.06 and (
+                mid_gap >= 0.55 or (w0_dur <= 0.14 and w1_dur >= 1.35 and mid_gap <= 0.05)
             ):
                 issues.append(
                     HealthIssue(
@@ -204,7 +199,7 @@ def check_alignment(
                         i,
                         f"first word {w0.text!r} snapped onto previous line tail "
                         f"(gap {lead_gap * 1000:.0f}ms, next gap {mid_gap:.2f}s)",
-                        severity="warn",
+                        severity="error",
                     )
                 )
 
@@ -236,14 +231,19 @@ def check_alignment(
                 HealthIssue("split_line", i, f"intra-line gap of {max(gaps):.1f}s (> {eff_gap}s)")
             )
 
-        # Runaway single word (> max_word_dur).
-        longest = max(w.end - w.start for w in timed)  # type: ignore[operator]
-        if longest > max_word_dur + 1e-3:
-            issues.append(
-                HealthIssue(
-                    "runaway_word", i, f"single word spans {longest:.1f}s (> {max_word_dur}s)"
-                )
+        # Runaway single word (> max_word_dur; phrase-final melisma on >=2-word bar allowed up to 10s).
+        for k_w, w in enumerate(timed):
+            wd = float(w.end) - float(w.start)  # type: ignore[arg-type]
+            cap_w = (
+                max(max_word_dur, 10.0)
+                if (len(timed) >= 2 and k_w == len(timed) - 1)
+                else max_word_dur
             )
+            if wd > cap_w + 1e-3:
+                issues.append(
+                    HealthIssue("runaway_word", i, f"single word spans {wd:.1f}s (> {cap_w}s)")
+                )
+                break
 
         # Jagged / collapsed single word (< 40 ms).
         shortest = min(w.end - w.start for w in timed)  # type: ignore[operator]

@@ -282,3 +282,43 @@ def test_flat_fallback_bar_blocked_and_rejected_by_monotonic_ratchet() -> None:
     ratchet_bar_edits([good_l1], cur, active, levels, frame_s, "bad_stage")
     assert cur[0].words[-1].start == 24.38
     assert check_alignment(cur) == []
+
+
+def test_orphan_lead_word_blocked_and_repaired_across_breath_valley() -> None:
+    from deepcuts.stages.align.prosody import enforce_acoustic_bar_invariants
+
+    frame_s = 0.02
+    n = int(40.0 / frame_s)
+    active = [False] * n
+    levels = [-60.0] * n
+    onsets = [0.0] * n
+    # Bar 2 ("I wanted to say") sung [24.8, 27.1], breath valley [27.1, 27.6], Bar 3 ("I missed you...") [27.6, 31.6]
+    for f in range(int(24.8 / frame_s), int(27.1 / frame_s)):
+        active[f] = True
+        levels[f] = -14.0
+    for f in range(int(27.6 / frame_s), int(31.6 / frame_s)):
+        active[f] = True
+        levels[f] = -12.0
+
+    l2 = _mk_line(
+        [("I", 24.84, 24.96), ("wanted", 24.96, 25.48), ("to", 25.48, 25.66), ("say", 25.66, 26.52)]
+    )
+    # "I" of Bar 3 snapped onto Bar 2's "say" at 26.52-26.98, leaving a 0.64s dead freeze before "missed" at 27.62
+    l3 = _mk_line(
+        [
+            ("I", 26.52, 26.98),
+            ("missed", 27.62, 28.52),
+            ("you", 28.52, 28.76),
+            ("when", 28.76, 29.20),
+            ("you", 29.20, 29.60),
+            ("walked", 29.60, 30.28),
+            ("away", 30.28, 31.60),
+        ]
+    )
+    lines = [l2, l3]
+    issues = check_alignment(lines)
+    assert any(x.code == "orphan_lead_word" and x.severity == "error" for x in issues)
+
+    enforce_acoustic_bar_invariants(lines, active, levels, onsets, frame_s)
+    assert l3.words[0].start is not None and l3.words[0].start >= 27.10
+    assert not any(x.code == "orphan_lead_word" for x in check_alignment(lines))
