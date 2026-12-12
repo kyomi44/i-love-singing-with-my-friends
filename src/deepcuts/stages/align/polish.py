@@ -117,11 +117,16 @@ def fit_to_voicing(
                     cur_db = sum(levels_db[f:hi_cur]) / max(1, hi_cur - f)  # type: ignore[index]
                     rmean = sum(win_pre) / len(win_pre)
                     rmin = min(win_pre)
+                    tapered = rmin <= ref_db - 4.5
                     sharp_single = (
-                        has_onsets and onset_strength[f] >= 0.35 and (levels_db[f] - rmin) >= 3.8
+                        tapered
+                        and has_onsets
+                        and onset_strength[f] >= 0.35
+                        and (levels_db[f] - rmin) >= 3.8
                     )  # type: ignore[index]
                     glide_surge = (
-                        cur_db >= voiced_floor
+                        tapered
+                        and cur_db >= voiced_floor
                         and (cur_db - rmean) >= 4.2
                         and (cur_db - rmin) >= 5.2
                     )

@@ -57,8 +57,8 @@ def _lead_gutted_by_backing(stems: StemSet) -> bool:
     try:
         from deepcuts.evals import _mean_volume_db
 
-        lead_db = _mean_volume_db(stems.lead)
-        back_db = _mean_volume_db(stems.backing)
+        lead_db = _mean_volume_db(stems.lead, 0.0, 9999.0)
+        back_db = _mean_volume_db(stems.backing, 0.0, 9999.0)
         if lead_db is None or back_db is None:
             return False
         return back_db >= lead_db - 4.0 and back_db > -45.0

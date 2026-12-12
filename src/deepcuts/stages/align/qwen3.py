@@ -20,6 +20,7 @@ from deepcuts.errors import MissingExtra
 from deepcuts.models import Line, Word
 from deepcuts.stages.align.coarse import (
     AlignmentChunk,
+    build_silent_stanza_chunks,
     estimate_lrc_island_offset,
     group_into_chunks,
     match_lines_to_islands,
@@ -586,10 +587,16 @@ class Qwen3Aligner:
             pad_after=self.cfg.window_pad_after,
         )
         grounded = bool(tokens) or has_anchors
+        stanza_line_bounds: list[tuple[float, float]] | None = None
         if use_anchored or (has_anchors and offset is not None):
-            chunks = [
-                AlignmentChunk(start=m.start, end=m.end, line_indices=[m.line_idx]) for m in matches
-            ]
+            chunks, stanza_line_bounds = build_silent_stanza_chunks(
+                out,
+                float(offset or 0.0),
+                feats.active,
+                feats.levels_db,
+                feats.frame_s,
+                feats.duration,
+            )
         else:
             chunks = group_into_chunks(matches, grounded=grounded)
         log.info(
@@ -649,8 +656,22 @@ class Qwen3Aligner:
             feats.levels_db, feats.onset_strength, feats.active, feats.frame_s
         )
         per_line_chunks = use_anchored or (has_anchors and offset is not None)
-        line_bounds = [(m.start, m.end) for m in matches] if per_line_chunks else None
+        line_bounds = (
+            stanza_line_bounds
+            if stanza_line_bounds is not None
+            else ([(m.start, m.end) for m in matches] if per_line_chunks else None)
+        )
         ctc_repair = self._make_ctc_repair(audio, language, feats.active)
+        if per_line_chunks and offset is not None and line_bounds is not None:
+            self._repair_anchor_invasions(
+                out,
+                float(offset),
+                line_bounds,
+                feats.active,
+                nuclei,
+                feats.frame_s,
+                ctc_repair=ctc_repair,
+            )
         self._refine_lines_with_ctc(
             out, feats.active, feats.frame_s, ctc_repair, line_bounds=line_bounds
         )
@@ -665,6 +686,18 @@ class Qwen3Aligner:
         )
         if repaired:
             log.info("singability repair fixed %d collapsed/frozen span(s)", repaired)
+
+        # Recover post-silence line entrances where Qwen3 skipped a soft opening consonant/syllable
+        # (e.g. breathy "Wishing they..." or "Maybe yes..." after a clean silent pause).
+        self._recover_post_silence_entrances(
+            out,
+            chunks,
+            feats.active,
+            feats.levels_db,
+            nuclei,
+            feats.frame_s,
+            ctc_repair=ctc_repair,
+        )
 
         # Recover missed opening melisma entrances on verified anchored lines (e.g. a 6s held
         # "Ohhhhh, hm" split by a micro-breath where Qwen3 latched onto the post-breath tail).
@@ -795,6 +828,183 @@ class Qwen3Aligner:
                         if sum(1 for f in range(fa, fb) if active[f]) / max(1, fb - fa) >= 0.65:
                             timed_t[-1].end = orig_last_end
                     line.words = trial
+
+    @staticmethod
+    def _repair_anchor_invasions(
+        lines: list[Line],
+        offset: float,
+        line_bounds: list[tuple[float, float]],
+        active: list[bool],
+        nuclei: list[float],
+        frame_s: float,
+        *,
+        ctc_repair=None,
+    ) -> None:
+        """If Qwen3 skipped a bar inside a multi-line stanza chunk (pushing line `i` >=0.8s past
+        line `i+1`'s anchor and crowding line `i+1` >1.1s late), re-partition lines `i` and `i+1`
+        inside their anchored windows via 20ms CTC Viterbi or syllable-nuclei DP.
+        """
+        from deepcuts.stages.align.singability import distribute_on_syllable_nuclei
+
+        n_lines = len(lines)
+        for i in range(n_lines - 1):
+            ln_a, ln_b = lines[i], lines[i + 1]
+            if ln_a.anchor is None or ln_b.anchor is None:
+                continue
+            ta = [w for w in ln_a.words if is_alignable(w.text) and w.timed]
+            tb = [w for w in ln_b.words if is_alignable(w.text) and w.timed]
+            if not ta or not tb:
+                continue
+            anc_a = float(ln_a.anchor) + offset
+            anc_b = float(ln_b.anchor) + offset
+            end_a = float(ta[-1].end)  # type: ignore[arg-type]
+            start_b = float(tb[0].start)  # type: ignore[arg-type]
+            # Line A invaded Line B's bar and pushed Line B >1.0s past its verified anchor
+            if end_a > anc_b + 0.65 and start_b > anc_b + 1.0:
+                prev_e = (
+                    float(lines[i - 1].end) if (i > 0 and lines[i - 1].end is not None) else 0.0
+                )
+                win_a0 = max(prev_e + 0.05, min(float(ta[0].start), anc_a))  # type: ignore[arg-type]
+                win_a1 = max(win_a0 + 0.5, anc_b - 0.05)
+                win_b0 = anc_b - 0.35
+                win_b1 = max(win_b0 + 0.6, float(tb[-1].end), line_bounds[i + 1][1])  # type: ignore[arg-type]
+                for ln_x, w0, w1 in ((ln_a, win_a0, win_a1), (ln_b, win_b0, win_b1)):
+                    done = False
+                    if ctc_repair is not None:
+                        trial = [w.model_copy(deep=True) for w in ln_x.words]
+                        for tw in trial:
+                            tw.start = tw.end = tw.confidence = None
+                        if ctc_repair(trial, w0, w1) and all(
+                            tw.timed for tw in trial if is_alignable(tw.text)
+                        ):
+                            ln_x.words = trial
+                            done = True
+                    if not done:
+                        al_x = [w for w in ln_x.words if is_alignable(w.text)]
+                        distribute_on_syllable_nuclei(
+                            al_x, max(0.0, w0), w1, nuclei, active, frame_s
+                        )
+                # Maintain strict monotonicity across the repaired boundary
+                ta2 = [w for w in ln_a.words if w.timed]
+                tb2 = [w for w in ln_b.words if w.timed]
+                if ta2 and tb2 and float(ta2[-1].end) > float(tb2[0].start):  # type: ignore[arg-type]
+                    ta2[-1].end = tb2[0].start
+
+    @staticmethod
+    def _recover_post_silence_entrances(
+        lines: list[Line],
+        chunks: list[AlignmentChunk],
+        active: list[bool],
+        levels_db: list[float],
+        nuclei: list[float],
+        frame_s: float,
+        *,
+        ctc_repair=None,
+    ) -> None:
+        """Snap/realign any post-silence line entrance that lags a sustained vocal burst by >240ms."""
+        from deepcuts.stages.align.singability import distribute_on_syllable_nuclei
+
+        n = min(len(active), len(levels_db)) if levels_db else len(active)
+        if n == 0 or frame_s <= 0 or not lines:
+            return
+        loud_floor = -30.0
+        if levels_db:
+            ranked = sorted(levels_db[:n])
+            p95 = ranked[min(n - 1, int(0.95 * n))]
+            loud_floor = max(-31.0, p95 - 15.0)
+
+        chunk_starts = {ch.line_indices[0]: ch.start for ch in chunks if ch.line_indices}
+        min_burst_f = max(1, int(round(0.14 / frame_s)))
+        min_sil_f = max(1, int(round(0.30 / frame_s)))
+
+        for i, line in enumerate(lines):
+            alignable = [w for w in line.words if is_alignable(w.text) and w.timed]
+            if not alignable or all(is_nonlexical_word(w.text) for w in alignable):
+                continue
+            w0 = alignable[0]
+            s0 = float(w0.start)  # type: ignore[arg-type]
+            e_last = float(alignable[-1].end)  # type: ignore[arg-type]
+            prev_end = float(lines[i - 1].end) if (i > 0 and lines[i - 1].end is not None) else 0.0
+
+            if i in chunk_starts:
+                win_lo = max(prev_end + 0.10, chunk_starts[i])
+            else:
+                # Only trigger inside a multi-line chunk if a genuine >=0.30s silent pause occurred
+                f_prev = max(0, int(round(prev_end / frame_s)))
+                f_cur = min(n, int(s0 / frame_s))
+                if f_cur - f_prev < min_sil_f + min_burst_f:
+                    continue
+                # Find the end of the last >=0.30s silent run after prev_end
+                sil_end_f: int | None = None
+                f = f_prev
+                while f < f_cur:
+                    if active[f]:
+                        f += 1
+                        continue
+                    r0 = f
+                    while f < f_cur and not active[f]:
+                        f += 1
+                    if f - r0 >= min_sil_f:
+                        sil_end_f = f
+                if sil_end_f is None:
+                    continue
+                win_lo = sil_end_f * frame_s
+
+            if s0 - win_lo <= 0.24:
+                continue
+            f_lo = max(0, int(win_lo / frame_s))
+            f_hi = min(n, int(s0 / frame_s))
+            # Find first sustained (>=140ms) loud active burst in [win_lo, s0]
+            attack_f: int | None = None
+            run = 0
+            for f in range(f_lo, f_hi):
+                is_loud = active[f] and (not levels_db or levels_db[f] >= loud_floor)
+                if is_loud:
+                    run += 1
+                    if run >= min_burst_f:
+                        attack_f = f - run + 1
+                        break
+                else:
+                    run = 0
+            if attack_f is None:
+                continue
+            t_attack = attack_f * frame_s
+            lag = s0 - t_attack
+            if lag <= 0.24 or lag > 4.0:
+                continue
+
+            # 1) Try 20ms CTC Viterbi across [t_attack - 0.08, e_last + 0.12]
+            fixed_by_ctc = False
+            if ctc_repair is not None and len(alignable) >= 2:
+                trial = [w.model_copy(deep=True) for w in line.words]
+                for tw in trial:
+                    tw.start = tw.end = tw.confidence = None
+                if ctc_repair(trial, max(prev_end, t_attack - 0.08), e_last + 0.12) and all(
+                    tw.timed for tw in trial if is_alignable(tw.text)
+                ):
+                    timed_t = [tw for tw in trial if tw.timed]
+                    if timed_t and abs(float(timed_t[0].start) - t_attack) <= 0.26:  # type: ignore[arg-type]
+                        if float(timed_t[-1].end) < e_last:  # type: ignore[arg-type]
+                            timed_t[-1].end = round(e_last, 3)
+                        line.words = trial
+                        fixed_by_ctc = True
+            if fixed_by_ctc:
+                continue
+
+            # 2) Deterministic acoustic onset recovery
+            if lag <= 0.65 or len(alignable) == 1:
+                w0.start = round(max(prev_end + 0.04, t_attack), 3)
+                if float(w0.end) < float(w0.start) + 0.12:  # type: ignore[arg-type]
+                    w0.end = round(float(w0.start) + 0.12, 3)  # type: ignore[arg-type]
+            else:
+                distribute_on_syllable_nuclei(
+                    alignable,
+                    max(prev_end + 0.04, t_attack),
+                    max(t_attack + 0.40, e_last),
+                    nuclei,
+                    active,
+                    frame_s,
+                )
 
     @staticmethod
     def _recover_anchored_melisma_starts(

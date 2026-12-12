@@ -465,3 +465,68 @@ def test_phonetic_reconciliation_prefers_official_on_homophones_and_trusts_new_w
     assert out[7] == "[02:34.00] A piece of meat, yeah"
     # Entirely new outro line not in official -> trust transcription
     assert out[8] == "[02:42.00] Brand new outro line sung aloud"
+
+
+def test_silent_stanza_chunking_merges_legato_lines_and_splits_only_in_silence():
+    from deepcuts.stages.align.coarse import build_silent_stanza_chunks
+
+    fs = 0.02
+    # 0..1.0s silence, 1.0..9.0s continuous legato across L1 & L2, 9.0..10.5s silence, 10.5..14.0s L3
+    n = int(16.0 / fs)
+    active = [False] * n
+    levels_db = [-60.0] * n
+    for f in range(int(1.0 / fs), int(9.0 / fs)):
+        active[f] = True
+        levels_db[f] = -14.0
+    for f in range(int(10.5 / fs), int(14.0 / fs)):
+        active[f] = True
+        levels_db[f] = -14.0
+
+    lines = [
+        L("Shall I be the one for you", anchor=1.1),
+        L("Who pinches you softly but sure", anchor=5.8),  # +1.0s late LRC stamp inside legato!
+        L("Wishing they would be heard", anchor=10.6),
+    ]
+    chunks, bounds = build_silent_stanza_chunks(lines, 0.0, active, levels_db, fs, 16.0)
+    # L1 and L2 must stay in ONE joint chunk (no mid-word slice at 5.8 - 0.5 = 5.3s!), while L3 splits in the 9.0..10.5s silence
+    assert len(chunks) == 2
+    assert chunks[0].line_indices == [0, 1]
+    assert 9.1 <= chunks[0].end <= 10.4
+    assert chunks[1].line_indices == [2]
+    assert chunks[1].start == chunks[0].end
+    # Soft line_bounds on L2 allow >=2s early pickup before the 5.8s anchor
+    assert bounds[1][0] <= 3.85
+
+
+def test_tier2_late_line_onsets_and_mirex_metrics():
+    from deepcuts.evals import _word_error_rate, check_late_line_onsets, score_mirex_onsets
+
+    fs = 0.02
+    n = int(20.0 / fs)
+    active = [False] * n
+    levels_db = [-60.0] * n
+    # L1 active 1.0..4.0s; silence 4.0..5.0s; L2 sings 5.0..9.0s, but aligned late at 6.6s (+1.6s lag!)
+    for f in range(int(1.0 / fs), int(4.0 / fs)):
+        active[f] = True
+        levels_db[f] = -12.0
+    for f in range(int(5.0 / fs), int(9.0 / fs)):
+        active[f] = True
+        levels_db[f] = -11.0
+
+    lines = [
+        Line(words=[W("Whenever", 1.02, 2.0), W("songs", 2.0, 3.95)]),
+        Line(words=[W("Wishing", 6.60, 7.2), W("heard", 7.2, 8.8)]),
+    ]
+    issues = check_late_line_onsets(lines, active, levels_db, fs)
+    assert any(
+        x.code == "late_line_onset" and x.line_idx == 1 and x.severity == "error" for x in issues
+    )
+
+    assert (
+        _word_error_rate(["Wishing", "they", "would", "be", "heard"], ["would", "be", "heard"])
+        == 0.4
+    )
+    m = score_mirex_onsets([1.02, 5.08, 10.25, 15.01], [1.00, 5.00, 10.00, 15.00])
+    assert m.count == 4
+    assert m.pco_100ms == 75.0
+    assert m.pco_300ms == 100.0

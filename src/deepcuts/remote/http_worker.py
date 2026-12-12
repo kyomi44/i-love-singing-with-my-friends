@@ -25,6 +25,7 @@ import gc
 import json
 import logging
 import os
+import subprocess
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -361,7 +362,17 @@ class HttpWorkerAligner:
     ) -> tuple[list[Line], float | None]:
         base = _worker_url(self.cfg, self.target)
         wc = _worker_cfg(self.cfg, self.target)
-        upload = flac_bytes(audio_path)
+        # Qwen3, CTC, VAD, and F0 all operate on 16kHz mono; 16kHz mono FLAC is ~4 MB for a 6-min
+        # ballad (vs ~34 MB base64 for 44.1kHz stereo), staying well inside Cloud Run's 32 MB limit.
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", str(audio_path), "-ac", "1", "-ar", "16000", "-f", "flac", "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+        )  # fmt: skip
+        upload = proc.stdout
         try:
             resp = httpx.post(
                 f"{base}/align",
@@ -380,9 +391,10 @@ class HttpWorkerAligner:
                 f"GPU worker ({self.target}) /align failed at {base}: {exc}"
             ) from exc
         if resp.status_code != 200:
-            detail = (
-                resp.json().get("error", resp.text) if resp.content else f"HTTP {resp.status_code}"
-            )
+            try:
+                detail = resp.json().get("error", resp.text[:300])
+            except ValueError:
+                detail = f"HTTP {resp.status_code}: {resp.text[:200]}"
             raise DeepcutsError(f"GPU worker ({self.target}) /align error: {detail}")
         res = resp.json()
         for note in res.get("log", []):

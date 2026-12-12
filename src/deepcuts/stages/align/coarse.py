@@ -197,12 +197,13 @@ def estimate_lrc_island_offset(
     islands: list[Island],
     *,
     max_shift: float = 15.0,
-    step: float = 0.25,
+    step: float = 0.10,
 ) -> float:
-    """Find the shift that puts the most LRC anchors inside vocal islands (outlier-robust).
+    """Find the shift that best aligns LRC anchors with vocal islands and their true onsets.
 
-    Unlike a simple median over all lines, a garbage stamp (like 0:00 for a 2:53 intro) only
-    loses 1 vote instead of pulling the window off the singing.
+    Uses a 0.35s pre-onset soft ramp (so an anchor tapped 60ms early isn't punished by a 0->1 cliff
+    that biases the global offset +0.7s late) plus an onset-proximity bonus when an anchor lands
+    right on an island's acoustic entrance.
     """
     if not anchors or not islands:
         return 0.0
@@ -215,9 +216,10 @@ def estimate_lrc_island_offset(
         for a in anchors:
             t = a + shift
             for isl in islands:
-                if isl.start <= t <= isl.end:
-                    # Slight bonus for landing near the start of an island / small shift.
-                    hits += 1.0
+                if isl.start - 0.35 <= t <= isl.end:
+                    base = 0.65 + 0.35 * ((t - (isl.start - 0.35)) / 0.35) if t < isl.start else 1.0
+                    onset_bonus = 0.35 * max(0.0, 1.0 - abs(t - isl.start) / 0.75)
+                    hits += base + onset_bonus
                     break
         # Tie-break toward smaller shift magnitude.
         score = hits - abs(shift) * 1e-4
@@ -553,6 +555,157 @@ def group_into_chunks(
                 )
             )
     return chunks
+
+
+def build_silent_stanza_chunks(
+    lines: list[Line],
+    offset: float,
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    duration: float,
+    *,
+    min_silence_s: float = 0.30,
+    max_chunk_dur: float = 22.0,
+    max_lines: int = 4,
+) -> tuple[list[AlignmentChunk], list[tuple[float, float]]]:
+    """Partition anchored lines into silent-bounded multi-line stanza chunks.
+
+    Never slices audio through continuous legato singing unless a single uninterrupted stretch
+    exceeds `max_chunk_dur` (or a line is purely non-lexical, which needs its own bar window so
+    repeated 'Oooh' / 'Ohh' lines don't collapse together). Cuts happen at the exact midpoint of
+    real silent pauses with zero unprompted neighbor-vocal overlap.
+    """
+    from deepcuts.stages.align.matching import is_nonlexical_word
+
+    n_lines = len(lines)
+    if n_lines == 0:
+        return [], []
+    n_frames = min(len(active), len(levels_db)) if levels_db else len(active)
+    shifted = [max(0.0, float(ln.anchor or 0.0) + offset) for ln in lines]
+    is_nonlex = [
+        bool(al) and all(is_nonlexical_word(w.text) for w in al)
+        for al in ([w for w in ln.words if is_alignable(w.text)] for ln in lines)
+    ]
+
+    def _find_silent_midpoint(t_lo: float, t_hi: float, target: float) -> float | None:
+        if n_frames == 0 or frame_s <= 0 or t_hi - t_lo < min_silence_s:
+            return None
+        f0 = max(0, int(t_lo / frame_s))
+        f1 = min(n_frames, int(round(t_hi / frame_s)))
+        min_run = max(1, int(round(min_silence_s / frame_s)))
+        runs: list[tuple[float, float]] = []
+        f = f0
+        while f < f1:
+            if active[f]:
+                f += 1
+                continue
+            r0 = f
+            while f < f1 and not active[f]:
+                f += 1
+            if f - r0 >= min_run:
+                runs.append((r0 * frame_s, f * frame_s))
+        if not runs:
+            return None
+        best = min(
+            runs,
+            key=lambda r: abs(0.5 * (r[0] + r[1]) - target) - 0.15 * min(2.0, r[1] - r[0]),
+        )
+        return round(0.5 * (best[0] + best[1]), 3)
+
+    def _find_quietest_valley(t_lo: float, t_hi: float, target: float) -> float:
+        if n_frames == 0 or frame_s <= 0 or not levels_db or t_hi <= t_lo:
+            return round(max(0.0, min(duration, target)), 3)
+        f0 = max(0, int(t_lo / frame_s))
+        f1 = min(n_frames, max(f0 + 1, int(round(t_hi / frame_s))))
+        best_f = min(
+            range(f0, f1),
+            key=lambda f: levels_db[f] + 1.8 * abs(f * frame_s - target),
+        )
+        return round(best_f * frame_s, 3)
+
+    # First active frame before line 0 (don't chop an early pickup before anchor 0)
+    first_ws = max(0.0, shifted[0] - 1.5)
+    if n_frames > 0 and frame_s > 0:
+        sil0 = _find_silent_midpoint(
+            max(0.0, shifted[0] - 3.0), shifted[0] + 0.15, shifted[0] - 0.4
+        )
+        if sil0 is not None:
+            first_ws = sil0
+
+    chunks: list[AlignmentChunk] = []
+    cur_start = first_ws
+    cur_indices: list[int] = [0]
+    hard_nonlex_bounds: dict[int, tuple[float, float]] = {}
+
+    for i in range(1, n_lines):
+        prev_s = shifted[i - 1]
+        cur_s = shifted[i]
+        search_lo = max(cur_start + 0.35, prev_s + 0.30, cur_s - 2.2)
+        search_hi = min(duration - 0.1, cur_s + 1.4)
+        if i + 1 < n_lines:
+            search_hi = min(search_hi, shifted[i + 1] - 0.25)
+
+        sil_cut = (
+            _find_silent_midpoint(search_lo, search_hi, cur_s) if search_hi > search_lo else None
+        )
+        force_split = (
+            is_nonlex[i - 1]
+            or is_nonlex[i]
+            or (cur_s - cur_start) >= max_chunk_dur
+            or len(cur_indices) >= max_lines
+        )
+
+        if sil_cut is not None:
+            chunks.append(AlignmentChunk(start=cur_start, end=sil_cut, line_indices=cur_indices))
+            cur_start = sil_cut
+            cur_indices = [i]
+        elif force_split:
+            v_lo = max(cur_start + 0.4, prev_s + 0.35, cur_s - 1.5)
+            v_hi = min(duration - 0.1, max(v_lo + 0.1, cur_s + 0.8))
+            valley = _find_quietest_valley(v_lo, v_hi, cur_s)
+            chunks.append(AlignmentChunk(start=cur_start, end=valley, line_indices=cur_indices))
+            cur_start = valley
+            cur_indices = [i]
+        else:
+            # Continuous legato singing across line i-1 -> i: keep in same joint stanza chunk!
+            cur_indices.append(i)
+
+    # Final chunk end: cut at real silence after the last line if one exists before instrumental outro
+    last_s = shifted[-1]
+    last_end_anchor = (
+        float(lines[-1].anchor_end) + offset
+        if lines[-1].anchor_end is not None
+        else min(duration, last_s + 12.0)
+    )
+    tail_sil = _find_silent_midpoint(
+        min(duration, last_s + 1.0),
+        min(duration, max(last_end_anchor + 4.0, last_s + 16.0)),
+        last_end_anchor + 0.8,
+    )
+    final_end = (
+        tail_sil
+        if tail_sil is not None
+        else min(duration, max(last_end_anchor + 2.5, cur_start + 1.0))
+    )
+    chunks.append(
+        AlignmentChunk(start=cur_start, end=round(final_end, 3), line_indices=cur_indices)
+    )
+
+    # Build soft line_bounds: tight on isolated non-lexical chunks, generous (±2.5s) on lexical lines
+    line_bounds: list[tuple[float, float]] = [(0.0, duration)] * n_lines
+    for ch in chunks:
+        for li in ch.line_indices:
+            if is_nonlex[li] and len(ch.line_indices) == 1:
+                hard_nonlex_bounds[li] = (ch.start, ch.end)
+                line_bounds[li] = (ch.start, ch.end)
+            else:
+                s_lo = max(ch.start, shifted[li] - 2.0)
+                nxt_s = shifted[li + 1] if li + 1 < n_lines else ch.end
+                s_hi = min(ch.end, max(s_lo + 0.8, nxt_s + 0.65))
+                line_bounds[li] = (round(s_lo, 3), round(s_hi, 3))
+
+    return chunks, line_bounds
 
 
 # ---- Coarse island ASR (lazy imports) --------------------------------------------------

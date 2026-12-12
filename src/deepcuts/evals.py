@@ -43,6 +43,8 @@ class HealthIssue:
         "anchor_drift",
         "lead_in_backing",
         "uncovered_vocals",
+        "late_line_onset",
+        "crop_wer_mismatch",
     ]
     line_idx: int  # 0-based
     detail: str
@@ -531,7 +533,226 @@ def _check_song_uncovered_vocals(vocals_wav: Path, lines: list[Line]) -> list[He
     from deepcuts.stages.align.islands import extract_vocal_features
 
     feats = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
-    return check_uncovered_vocals(lines, feats.active, feats.levels_db, feats.frame_s)
+    issues = check_uncovered_vocals(lines, feats.active, feats.levels_db, feats.frame_s)
+    issues.extend(check_late_line_onsets(lines, feats.active, feats.levels_db, feats.frame_s))
+    return issues
+
+
+def check_late_line_onsets(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    *,
+    min_silence_s: float = 0.22,
+    warn_lag_s: float = 0.35,
+    error_lag_s: float = 0.65,
+) -> list[HealthIssue]:
+    """Tier-2 zero-label acoustic onset check: catches both post-silence/breath entrance lags AND
+    amputated legato pickups where >=0.55s of loud singing sits uncovered right before `line.start`.
+    """
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0 or not lines:
+        return []
+    ranked = sorted(levels_db[:n])
+    loud = ranked[min(n - 1, int(0.95 * n))]
+    loud_floor = max(-30.0, loud - 14.0)
+    breath_floor = loud_floor - 7.5
+    min_sil_f = max(1, int(round(min_silence_s / frame_s)))
+    min_burst_f = max(1, int(round(0.14 / frame_s)))
+
+    issues: list[HealthIssue] = []
+    prev_end = 0.0
+    for i, ln in enumerate(lines):
+        timed = [w for w in ln.words if w.timed]
+        if not timed:
+            continue
+        s0 = float(timed[0].start)  # type: ignore[arg-type]
+        e_last = float(timed[-1].end)  # type: ignore[arg-type]
+        if all(is_nonlexical_word(w.text) for w in timed):
+            prev_end = max(prev_end, e_last)
+            continue
+
+        f_prev = max(0, int(round(prev_end / frame_s)))
+        f_cur = min(n, int(s0 / frame_s))
+        flagged = False
+        if f_cur - f_prev >= min_sil_f + min_burst_f:
+            # 1) Post-silence or breath-dip entrance lag
+            sil_end_f: int | None = None
+            f = f_prev
+            while f < f_cur:
+                is_quiet = (not active[f]) or (levels_db[f] < breath_floor)
+                if not is_quiet:
+                    f += 1
+                    continue
+                r0 = f
+                while f < f_cur and ((not active[f]) or (levels_db[f] < breath_floor)):
+                    f += 1
+                if f - r0 >= min_sil_f:
+                    sil_end_f = f
+            if sil_end_f is not None:
+                run = 0
+                attack_f: int | None = None
+                for f in range(sil_end_f, f_cur):
+                    if active[f] and levels_db[f] >= loud_floor:
+                        run += 1
+                        if run >= min_burst_f:
+                            attack_f = f - run + 1
+                            break
+                    else:
+                        run = 0
+                if attack_f is not None:
+                    t_attack = attack_f * frame_s
+                    lag = s0 - t_attack
+                    if lag >= warn_lag_s:
+                        sev: Literal["error", "warn"] = "error" if lag >= error_lag_s else "warn"
+                        issues.append(
+                            HealthIssue(
+                                "late_line_onset",
+                                i,
+                                f"line starts {lag:.2f}s after vocal entrance ({t_attack:.2f}s vs {s0:.2f}s)",
+                                severity=sev,
+                            )
+                        )
+                        flagged = True
+
+        # 2) Uncovered pre-line legato singing between prev_end and s0 (e.g. chopped pickup beat)
+        if not flagged and s0 - prev_end >= 0.55 and s0 - prev_end <= 2.4:
+            f_lo = max(0, int((prev_end + 0.12) / frame_s))
+            f_hi = min(n, int((s0 - 0.06) / frame_s))
+            loud_dur = (
+                sum(1 for f in range(f_lo, f_hi) if active[f] and levels_db[f] >= loud_floor)
+                * frame_s
+            )
+            if loud_dur >= 0.50:
+                sev = "error" if loud_dur >= 0.80 else "warn"
+                issues.append(
+                    HealthIssue(
+                        "late_line_onset",
+                        i,
+                        f"{loud_dur:.2f}s of uncovered singing between prev line ({prev_end:.2f}s) and line start ({s0:.2f}s)",
+                        severity=sev,
+                    )
+                )
+        prev_end = max(prev_end, e_last)
+    return issues
+
+
+def _word_error_rate(ref_words: list[str], hyp_words: list[str]) -> float:
+    if not ref_words:
+        return 0.0
+    r = [re.sub(r"[^a-z0-9']", "", w.lower()) for w in ref_words]
+    h = [re.sub(r"[^a-z0-9']", "", w.lower()) for w in hyp_words]
+    r = [w for w in r if w]
+    h = [w for w in h if w]
+    if not r:
+        return 0.0
+    dp = list(range(len(h) + 1))
+    for i, rw in enumerate(r, start=1):
+        prev = dp[0]
+        dp[0] = i
+        for j, hw in enumerate(h, start=1):
+            cur = dp[j]
+            cost = 0 if rw == hw else 1
+            dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+            prev = cur
+    return dp[-1] / len(r)
+
+
+def check_crop_wer(
+    vocals_wav: Path,
+    lines: list[Line],
+    *,
+    transcribe_fn=None,
+    max_wer: float = 0.55,
+    pad_before_s: float = 0.08,
+    pad_after_s: float = 0.12,
+) -> list[HealthIssue]:
+    """Implicit Crop-WER eval (used in Qwen3 / Whisper alignment benchmarks): crop `vocals_wav`
+    strictly to each line's predicted `[start, end]`, transcribe the crop, and flag lines whose
+    chopped/shifted window misses the expected words (`WER > max_wer`).
+    """
+    import tempfile
+
+    if transcribe_fn is None:
+        try:
+            from faster_whisper import WhisperModel
+
+            wm = WhisperModel("base", device="cpu", compute_type="int8")
+
+            def _default_tx(wav_p: Path) -> str:
+                segs, _ = wm.transcribe(str(wav_p), beam_size=1, vad_filter=False)
+                return " ".join(s.text for s in segs)
+
+            transcribe_fn = _default_tx
+        except ImportError:
+            return []
+
+    issues: list[HealthIssue] = []
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for i, ln in enumerate(lines):
+            timed = [w for w in ln.words if w.timed]
+            if len(timed) < 3 or all(is_nonlexical_word(w.text) for w in timed):
+                continue
+            s0 = max(0.0, float(timed[0].start) - pad_before_s)  # type: ignore[arg-type]
+            e1 = float(timed[-1].end) + pad_after_s  # type: ignore[arg-type]
+            if e1 - s0 < 0.35:
+                continue
+            crop_p = tmp / f"line_{i}.wav"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{s0:.3f}", "-to", f"{e1:.3f}",
+                    "-i", str(vocals_wav), "-ac", "1", "-ar", "16000", str(crop_p),
+                ],
+                check=True,
+            )  # fmt: skip
+            hyp_text = str(transcribe_fn(crop_p) or "")
+            ref_words = [w.text for w in timed]
+            wer = _word_error_rate(ref_words, hyp_text.split())
+            if wer > max_wer:
+                issues.append(
+                    HealthIssue(
+                        "crop_wer_mismatch",
+                        i,
+                        f"cropped line audio WER={wer:.0%} ({hyp_text.strip()!r} vs {' '.join(ref_words)!r})",
+                        severity="warn",
+                    )
+                )
+    return issues
+
+
+@dataclass(frozen=True)
+class MirexAlignmentMetrics:
+    """Standard MIREX / Jamendo lyrics-to-audio alignment benchmark metrics."""
+
+    median_ae_ms: float
+    mean_ae_ms: float
+    pco_100ms: float
+    pco_200ms: float
+    pco_300ms: float
+    count: int
+
+
+def score_mirex_onsets(
+    pred_onsets_s: list[float],
+    gt_onsets_s: list[float],
+) -> MirexAlignmentMetrics:
+    """Compute MIREX Median/Mean Absolute Error (ms) and % Correct Onsets @ 100/200/300ms."""
+    pairs = list(zip(pred_onsets_s, gt_onsets_s, strict=True))
+    if not pairs:
+        return MirexAlignmentMetrics(0.0, 0.0, 100.0, 100.0, 100.0, 0)
+    errs_ms = [abs(float(p) - float(g)) * 1000.0 for p, g in pairs]
+    n = len(errs_ms)
+    return MirexAlignmentMetrics(
+        median_ae_ms=round(float(statistics.median(errs_ms)), 1),
+        mean_ae_ms=round(sum(errs_ms) / n, 1),
+        pco_100ms=round(100.0 * sum(1 for e in errs_ms if e <= 100.0) / n, 1),
+        pco_200ms=round(100.0 * sum(1 for e in errs_ms if e <= 200.0) / n, 1),
+        pco_300ms=round(100.0 * sum(1 for e in errs_ms if e <= 300.0) / n, 1),
+        count=n,
+    )
 
 
 def ready_for_publish(lines: list[Line]) -> tuple[bool, list[HealthIssue]]:
