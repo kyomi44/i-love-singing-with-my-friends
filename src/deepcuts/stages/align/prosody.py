@@ -88,7 +88,7 @@ def is_unstressed_function_word(text: str) -> bool:
 
 def is_content_word(text: str) -> bool:
     tok = normalize_lyric_token(text)
-    return bool(tok) and tok not in UNSTRESSED_FUNCTION_WORDS and len(tok) >= 3
+    return bool(tok) and tok not in UNSTRESSED_FUNCTION_WORDS and (len(tok) >= 3 or tok.isdigit())
 
 
 def vocal_floors(levels_db: list[float]) -> tuple[float, float]:
@@ -219,7 +219,8 @@ def line_prosody_defects(
                 (durs[k] for k in range(len(ws)) if k != j and is_content_word(ws[k].text)),
                 default=9.0,
             )
-            if min_content <= 0.22 or wd >= 1.35:
+            is_singable_pronoun = tok in ("i", "i'm", "you", "my", "me")
+            if min_content <= 0.24 or (not is_singable_pronoun and wd >= 1.35):
                 defects.append(
                     (
                         "melisma_steal",

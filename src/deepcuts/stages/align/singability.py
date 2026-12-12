@@ -33,13 +33,14 @@ _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 
 def estimate_syllables(text: str) -> int:
-    """Estimate spoken/sung syllable count for a word (Latin + CJK, minimum 1)."""
+    """Estimate spoken/sung syllable count for a word (Latin + CJK + digits, minimum 1)."""
     cjk = _CJK_RE.findall(text)
     if cjk:
         return max(1, len(cjk))
+    digits = re.findall(r"\d", text)
     clean = re.sub(r"[^a-z]", "", text.lower())
     if not clean:
-        return 1
+        return max(1, round(1.3 * len(digits))) if digits else 1
     if len(clean) <= 2:
         return 1
     # Count vowel groups, then adjust silent trailing 'e' (keeping '-le' like 'little'/'table').

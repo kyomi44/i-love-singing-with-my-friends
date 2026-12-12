@@ -356,6 +356,11 @@ class CtcAligner:
             tokens, text_starred = self._preprocess(
                 " ".join(normalize_melisma_word(w.text) for w in targets), language, star
             )
+            # Guard ctc-forced-aligner's C++ kernel against impossible T < L windows (repeated
+            # characters require interleaved blanks, so < 2*chars frames can segfault in C++).
+            min_frames = 2 * sum(len(str(t)) for t in tokens) + len(tokens) + 4
+            if not tokens or (b - a) < min_frames:
+                return False
             segments, scores, blank = cfa.get_alignments(emissions[a:b], tokens, self.tokenizer)
             spans = cfa.get_spans(tokens, segments, blank)
             results = cfa.postprocess_results(text_starred, spans, self.stride_ms, scores)
