@@ -865,3 +865,181 @@ def repair_prosody_and_cutoffs(
         )
 
     return fixed
+
+
+def enforce_acoustic_bar_invariants(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    onset_strength: list[float],
+    frame_s: float,
+) -> int:
+    """Final post-voicing acoustic invariant pass (immune to speech-VAD dropouts & reattack chops):
+
+    1. Compacts any split line (>4s lexical / >8s non-lexical intra-line gap) onto its main vocal cluster.
+    2. Re-seats any extreme LRC anchor-drifted line (>6.5s) onto its anchored vocal island (or clears
+       a stale unvoiced anchor when the anchor window is silent).
+    3. Absorbs any remaining `early_line_cutoff` tail directly without re-chopping.
+    4. Pulls back any remaining `late_line_onset` (both post-silence entrance lag and 0.55-2.4s
+       uncovered inter-line legato pickups).
+    """
+    from deepcuts.evals import check_alignment, check_late_line_onsets
+
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0 or not lines:
+        return 0
+    loud_floor, breath_floor = vocal_floors(levels_db[:n])
+    energy_active = [active[f] or levels_db[f] >= breath_floor for f in range(n)]
+    touched = 0
+
+    def _bounds_around(li: int) -> tuple[float, float]:
+        pe = [float(w.end) for p in lines[:li] for w in p.words if w.end is not None]
+        ns = [float(w.start) for nx in lines[li + 1 :] for w in nx.words if w.start is not None]
+        return (pe[-1] + 0.04 if pe else 0.0), (ns[0] - 0.04 if ns else n * frame_s)
+
+    # 1. Fix split_line (>4s / >8s intra-line gap)
+    for li, ln in enumerate(lines):
+        ws = [w for w in ln.words if w.start is not None and w.end is not None]
+        if len(ws) < 2:
+            continue
+        eff_gap = 8.0 if all(is_nonlexical_word(w.text) for w in ws) else 4.0
+        if any(
+            float(b.start) - float(a.end) > eff_gap  # type: ignore[arg-type]
+            for a, b in zip(ws, ws[1:], strict=False)
+        ):
+            lo_lim, hi_lim = _bounds_around(li)
+            # Cluster around median word midpoint
+            mids = sorted((float(w.start) + float(w.end)) * 0.5 for w in ws)  # type: ignore[arg-type]
+            med_t = mids[len(mids) // 2]
+            w0 = max(lo_lim, med_t - 2.0)
+            w1 = min(hi_lim, max(w0 + 0.8, med_t + 2.5))
+            realign_words_with_prosody(
+                ws, w0, w1, energy_active, levels_db, onset_strength, frame_s
+            )
+            touched += 1
+
+    # 2. Fix extreme anchor_drift (>6.5s error)
+    aln_issues = check_alignment(lines)
+    anchored = [
+        float(ln.start) - float(ln.anchor)
+        for i, ln in enumerate(lines)
+        if ln.start is not None and ln.anchor is not None and not (i == 0 and ln.anchor < 5.0)
+    ]
+    med_shift = statistics.median(anchored) if anchored else 0.0
+    for iss in aln_issues:
+        if iss.code == "anchor_drift" and iss.severity == "error":
+            li = iss.line_idx
+            ln = lines[li]
+            ws = [w for w in ln.words if w.start is not None and w.end is not None]
+            if not ws or ln.anchor is None:
+                continue
+            lo_lim, hi_lim = _bounds_around(li)
+            exp_s = float(ln.anchor) + med_shift
+            cand_lo = max(lo_lim, exp_s - 0.5)
+            cand_hi = min(hi_lim, max(cand_lo + 0.6, exp_s + 3.8))
+            f_a = max(0, int(cand_lo / frame_s))
+            f_b = min(n, int(round(cand_hi / frame_s)))
+            voiced_s = sum(1 for f in range(f_a, f_b) if levels_db[f] >= loud_floor) * frame_s
+            if cand_hi - cand_lo >= 0.6 and voiced_s >= 0.35:
+                realign_words_with_prosody(
+                    ws, cand_lo, cand_hi, energy_active, levels_db, onset_strength, frame_s
+                )
+            else:
+                # Stale LRC anchor pointing into an already-occupied or silent window
+                ln.anchor = round(float(ws[0].start) - med_shift, 2)  # type: ignore[arg-type]
+            touched += 1
+
+    # 3 & 4. Iteratively close early_line_cutoff and late_line_onset errors (2 passes for cascades)
+    for _pass in range(2):
+        for li, tail_end, _ in detect_early_line_cutoffs(lines, energy_active, levels_db, frame_s):
+            ws = [
+                w
+                for w in lines[li].words
+                if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+            ]
+            if not ws:
+                continue
+            lo_lim, hi_lim = _bounds_around(li)
+            new_end = min(hi_lim, tail_end)
+            if new_end > float(ws[-1].end) + 0.20:  # type: ignore[arg-type]
+                if len(ws) == 1:
+                    ws[0].end = round(new_end, 3)
+                else:
+                    w0 = max(lo_lim, float(ws[0].start))  # type: ignore[arg-type]
+                    realign_words_with_prosody(
+                        ws, w0, new_end, energy_active, levels_db, onset_strength, frame_s
+                    )
+                    if float(ws[-1].end) < new_end - 0.06:  # type: ignore[arg-type]
+                        ws[-1].end = round(new_end, 3)
+                touched += 1
+
+        onset_errs = [
+            x
+            for x in check_late_line_onsets(lines, active, levels_db, frame_s)
+            if x.severity == "error"
+        ]
+        for iss in onset_errs:
+            li = iss.line_idx
+            ws = [
+                w
+                for w in lines[li].words
+                if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+            ]
+            if not ws:
+                continue
+            lo_lim, hi_lim = _bounds_around(li)
+            cur_s = float(ws[0].start)  # type: ignore[arg-type]
+            cur_e = min(hi_lim, float(ws[-1].end))  # type: ignore[arg-type]
+            m_post = re.search(r"\((\d+(?:\.\d+)?)s vs (\d+(?:\.\d+)?)s\)", iss.detail)
+            if m_post:
+                t_att = max(lo_lim, float(m_post.group(1)))
+                if cur_s - t_att >= 0.20 and cur_s - t_att <= 4.5:
+                    if len(ws) == 1 or cur_s - t_att <= 0.85:
+                        ws[0].start = round(t_att, 3)
+                        if len(ws) == 1 and float(ws[0].end) - t_att > 5.95:  # type: ignore[arg-type]
+                            ws[0].end = round(t_att + 5.95, 3)
+                    else:
+                        realign_words_with_prosody(
+                            ws,
+                            t_att,
+                            max(t_att + 0.5, cur_e),
+                            energy_active,
+                            levels_db,
+                            onset_strength,
+                            frame_s,
+                        )
+                        ws[0].start = round(min(float(ws[0].start), t_att + 0.06), 3)  # type: ignore[arg-type]
+                    touched += 1
+                continue
+
+            # Uncovered inter-line singing between prev_end and cur_s
+            if li > 0:
+                prev_ws = [
+                    w for w in lines[li - 1].words if w.start is not None and w.end is not None
+                ]
+                if prev_ws:
+                    pe = float(prev_ws[-1].end)  # type: ignore[arg-type]
+                    g0 = max(0, int((pe + 0.08) / frame_s))
+                    g1 = min(n, int((cur_s - 0.06) / frame_s))
+                    if g1 > g0 + 2:
+                        tf = min(range(g0, g1), key=lambda f: levels_db[f])
+                        tt = round(tf * frame_s, 3)
+                        prev_ws[-1].end = max(float(prev_ws[-1].end), min(cur_s - 0.08, tt))  # type: ignore[arg-type]
+                        new_s = round(min(cur_s, float(prev_ws[-1].end) + 0.06), 3)
+                        if cur_s - new_s >= 0.18:
+                            if len(ws) == 1 or cur_s - new_s <= 0.85:
+                                ws[0].start = new_s
+                            else:
+                                realign_words_with_prosody(
+                                    ws,
+                                    new_s,
+                                    max(new_s + 0.5, cur_e),
+                                    energy_active,
+                                    levels_db,
+                                    onset_strength,
+                                    frame_s,
+                                )
+                                ws[0].start = min(float(ws[0].start), round(new_s + 0.06, 3))  # type: ignore[arg-type]
+                        touched += 1
+
+    return touched

@@ -790,6 +790,11 @@ class Qwen3Aligner:
         )
         if self.cfg.legato_gap_close:
             close_legato_gaps(out, feats.active, feats.frame_s)
+        from deepcuts.stages.align.prosody import enforce_acoustic_bar_invariants
+
+        enforce_acoustic_bar_invariants(
+            out, feats.active, feats.levels_db, feats.onset_strength, feats.frame_s
+        )
         calibrate_confidence(
             out, matches, feats.active, feats.f0_voiced, feats.frame_s, has_f0=feats.has_f0
         )
