@@ -966,11 +966,12 @@ class Qwen3Aligner:
         if levels_db:
             ranked = sorted(levels_db[:n])
             p95 = ranked[min(n - 1, int(0.95 * n))]
-            loud_floor = max(-31.0, p95 - 15.0)
+            loud_floor = max(-30.0, p95 - 14.0)
+        breath_floor = loud_floor - 7.5
 
         chunk_starts = {ch.line_indices[0]: ch.start for ch in chunks if ch.line_indices}
         min_burst_f = max(1, int(round(0.14 / frame_s)))
-        min_sil_f = max(1, int(round(0.30 / frame_s)))
+        min_sil_f = max(1, int(round(0.22 / frame_s)))
 
         for i, line in enumerate(lines):
             alignable = [w for w in line.words if is_alignable(w.text) and w.timed]
@@ -981,39 +982,65 @@ class Qwen3Aligner:
             e_last = float(alignable[-1].end)  # type: ignore[arg-type]
             prev_end = float(lines[i - 1].end) if (i > 0 and lines[i - 1].end is not None) else 0.0
 
+            win_lo: float | None = None
             if i in chunk_starts:
-                win_lo = max(prev_end + 0.10, chunk_starts[i])
+                win_lo = max(prev_end + 0.08, chunk_starts[i])
             else:
-                # Only trigger inside a multi-line chunk if a genuine >=0.30s silent pause occurred
                 f_prev = max(0, int(round(prev_end / frame_s)))
                 f_cur = min(n, int(s0 / frame_s))
-                if f_cur - f_prev < min_sil_f + min_burst_f:
-                    continue
-                # Find the end of the last >=0.30s silent run after prev_end
-                sil_end_f: int | None = None
-                f = f_prev
-                while f < f_cur:
-                    if active[f]:
-                        f += 1
-                        continue
-                    r0 = f
-                    while f < f_cur and not active[f]:
-                        f += 1
-                    if f - r0 >= min_sil_f:
-                        sil_end_f = f
-                if sil_end_f is None:
-                    continue
-                win_lo = sil_end_f * frame_s
+                if f_cur - f_prev >= min_sil_f + min_burst_f:
+                    # 1) Match check_late_line_onsets: detect >=0.22s breath/silence valley
+                    sil_end_f: int | None = None
+                    f = f_prev
+                    while f < f_cur:
+                        is_quiet = (not active[f]) or (
+                            bool(levels_db) and levels_db[f] < breath_floor
+                        )
+                        if not is_quiet:
+                            f += 1
+                            continue
+                        r0 = f
+                        while f < f_cur and (
+                            (not active[f]) or (bool(levels_db) and levels_db[f] < breath_floor)
+                        ):
+                            f += 1
+                        if f - r0 >= min_sil_f:
+                            sil_end_f = f
+                    if sil_end_f is not None:
+                        win_lo = sil_end_f * frame_s
 
-            if s0 - win_lo <= 0.24:
+                # 2) Uncovered inter-line legato pickup (0.55s <= gap <= 2.45s without full silence)
+                if win_lo is None and levels_db and 0.55 <= (s0 - prev_end) <= 2.45:
+                    g_lo = max(0, int((prev_end + 0.12) / frame_s))
+                    g_hi = min(n, int((s0 - 0.06) / frame_s))
+                    loud_dur = (
+                        sum(1 for f in range(g_lo, g_hi) if levels_db[f] >= loud_floor) * frame_s
+                    )
+                    if loud_dur >= 0.48 and g_hi > g_lo + 2:
+                        trough_f = min(range(g_lo, g_hi), key=lambda f: levels_db[f])
+                        t_trough = trough_f * frame_s
+                        # If prev line sustained up to the dip, extend prev line's final word to dip
+                        if i > 0 and t_trough >= prev_end + 0.35:
+                            prev_timed = [w for w in lines[i - 1].words if w.timed]
+                            if prev_timed and not is_nonlexical_word(prev_timed[-1].text):
+                                prev_timed[-1].end = round(min(s0 - 0.08, t_trough), 3)
+                                prev_end = float(prev_timed[-1].end)
+                        rem_loud = (
+                            sum(1 for f in range(trough_f, g_hi) if levels_db[f] >= loud_floor)
+                            * frame_s
+                        )
+                        if rem_loud >= 0.35:
+                            win_lo = max(prev_end + 0.04, t_trough)
+
+            if win_lo is None or s0 - win_lo <= 0.24:
                 continue
             f_lo = max(0, int(win_lo / frame_s))
             f_hi = min(n, int(s0 / frame_s))
-            # Find first sustained (>=140ms) loud active burst in [win_lo, s0]
+            # Find first sustained (>=140ms) loud vocal burst in [win_lo, s0] (immune to speech-VAD drop)
             attack_f: int | None = None
             run = 0
             for f in range(f_lo, f_hi):
-                is_loud = active[f] and (not levels_db or levels_db[f] >= loud_floor)
+                is_loud = (levels_db[f] >= loud_floor) if levels_db else active[f]
                 if is_loud:
                     run += 1
                     if run >= min_burst_f:

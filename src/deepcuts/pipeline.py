@@ -168,6 +168,38 @@ class Pipeline:
         self._done("lyrics", f"{len(lyr.lines)} lines via {source}")
         return lyr
 
+    def fill_uncovered_lyrics(
+        self, song: SongDir, stems: StemSet, lyrics: Lyrics, aln: Alignment
+    ) -> Lyrics | None:
+        """Closed-loop 2nd-pass Gemini check over >=2.3s uncovered loud vocal spans."""
+        from deepcuts.evals import find_uncovered_vocal_windows
+        from deepcuts.stages.lyrics.gemini import fill_uncovered_vocal_spans
+
+        if not lyrics.path or not lyrics.path.exists():
+            return None
+        windows = find_uncovered_vocal_windows(stems.vocals, aln.lines)
+        if not windows:
+            return None
+        cur_text = lyrics.path.read_text(encoding="utf-8")
+        with self._step(f"Checking {len(windows)} uncovered vocal span(s) (Gemini 2nd pass)"):
+            updated_lrc, added = fill_uncovered_vocal_spans(
+                stems.vocals,
+                song.load_meta(),
+                windows,
+                cur_text,
+                model=self.cfg.lyrics.gemini_model,
+                api_key_env=self.cfg.lyrics.gemini_api_key_env,
+            )
+        base_src = (song.lyrics_source() or "gemini:verify").removesuffix(":filled")
+        new_src = f"{base_src}:filled"
+        if added <= 0:
+            song.write_lyrics(cur_text, "lrc" if lyrics.synced else "txt", new_src)
+            return None
+        path = song.write_lyrics(updated_lrc, "lrc", new_src)
+        lyr = load_lyrics_file(path, new_src)
+        self._done("lyrics+", f"recovered {added} missed vocal line(s) across uncovered spans")
+        return lyr
+
     def align(self, song: SongDir, lyrics: Lyrics, stems: StemSet) -> Alignment:
         meta = song.load_meta()
         stem = alignment_stem(stems, self.cfg.align)
@@ -313,6 +345,13 @@ class Pipeline:
         if lyrics is None:
             lyrics = self.asr(song, stems)
         aln = self.align(song, lyrics, stems)
+        if mode in ("verify", "transcribe") and lyrics_file is None:
+            cur_src = song.lyrics_source() or ""
+            if self.forced("lyrics") or not cur_src.endswith(":filled"):
+                updated_lyr = self.fill_uncovered_lyrics(song, stems, lyrics, aln)
+                if updated_lyr is not None:
+                    lyrics = updated_lyr
+                    aln = self.align(song, lyrics, stems)
         self.diarize(song, stems)
         outputs = self.render(song, stems)
         flagged = low_confidence(

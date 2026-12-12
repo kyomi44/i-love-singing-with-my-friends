@@ -546,6 +546,66 @@ def check_uncovered_vocals(
     return issues
 
 
+def find_uncovered_vocal_windows(
+    vocals_wav: Path,
+    lines: list[Line],
+    *,
+    min_gap_s: float = 2.3,
+    merge_within_s: float = 1.8,
+) -> list[tuple[float, float, str, str]]:
+    """Return merged `(t0, t1, prev_line_text, next_line_text)` windows of loud uncovered singing
+    (including multi-second pre-line onset gaps >=2.0s) for targeted 2nd-pass Gemini verification.
+    """
+    from deepcuts.stages.align.islands import extract_vocal_features
+
+    feats = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
+    raw_issues = check_uncovered_vocals(
+        lines, feats.active, feats.levels_db, feats.frame_s, min_gap_s=min_gap_s
+    )
+    spans: list[tuple[float, float]] = []
+    for iss in raw_issues:
+        m = re.search(r"at (\d+(?:\.\d+)?)–(\d+(?:\.\d+)?)s", iss.detail)
+        if m:
+            spans.append((float(m.group(1)), float(m.group(2))))
+
+    # Also include >=2.0s post-silence pre-line vocal lags where an unlabelled phrase preceded line i.
+    onset_issues = check_late_line_onsets(lines, feats.active, feats.levels_db, feats.frame_s)
+    for iss in onset_issues:
+        m = re.search(r"\((\d+(?:\.\d+)?)s vs (\d+(?:\.\d+)?)s\)", iss.detail)
+        if m:
+            a, b = float(m.group(1)), float(m.group(2))
+            if b - a >= 2.0:
+                spans.append((a, b))
+
+    if not spans:
+        return []
+    spans.sort()
+    merged: list[tuple[float, float]] = [spans[0]]
+    for s, e in spans[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + merge_within_s and (max(pe, e) - ps) <= 28.0:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+
+    timed_lines = [
+        (float(ln.start), float(ln.end), ln.text)
+        for ln in lines
+        if ln.start is not None and ln.end is not None
+    ]
+    out: list[tuple[float, float, str, str]] = []
+    for s, e in merged:
+        prev_txt = ""
+        nxt_txt = ""
+        for ls, le, txt in timed_lines:
+            if le <= s + 0.4:
+                prev_txt = txt
+            elif ls >= e - 0.4 and not nxt_txt:
+                nxt_txt = txt
+        out.append((round(s, 2), round(e, 2), prev_txt, nxt_txt))
+    return out
+
+
 def _check_song_uncovered_vocals(vocals_wav: Path, lines: list[Line]) -> list[HealthIssue]:
     from deepcuts.stages.align.islands import extract_vocal_features
 

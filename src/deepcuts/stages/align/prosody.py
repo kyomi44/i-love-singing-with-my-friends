@@ -409,11 +409,7 @@ def detect_early_line_cutoffs(
         t0_f = max(0, int(round(le / frame_s)))
         t1_f = min(n, int(nxt_s / frame_s))
         first_loud = next(
-            (
-                f
-                for f in range(t0_f, min(t1_f, t0_f + near_f))
-                if active[f] and levels_db[f] >= loud_floor
-            ),
+            (f for f in range(t0_f, min(t1_f, t0_f + near_f)) if levels_db[f] >= loud_floor),
             None,
         )
         if first_loud is None:
@@ -423,7 +419,7 @@ def detect_early_line_cutoffs(
         loud_cnt = 0
         last_loud = first_loud
         while f < t1_f:
-            if active[f] and levels_db[f] >= loud_floor:
+            if levels_db[f] >= loud_floor:
                 loud_cnt += 1
                 last_loud = f
                 dip = 0
@@ -434,7 +430,7 @@ def detect_early_line_cutoffs(
             f += 1
         qrun = max_qrun = 0
         for k in range(last_loud + 1, t1_f):
-            if (not active[k]) or levels_db[k] < dip_floor:
+            if levels_db[k] < dip_floor:
                 qrun += 1
                 max_qrun = max(max_qrun, qrun)
             else:
@@ -478,8 +474,17 @@ def realign_words_with_prosody(
         min(n, max(f0 + 2, int(round(w1 / frame_s)))) if n > 0 else max(2, int(round(w1 / frame_s)))
     )
 
-    # Active-frame timeline so word durations never stretch across internal breath silences.
-    act_frames = [f for f in range(f0, f1) if active[f]] if n > 0 else []
+    # Active-frame timeline (including loud raspy belts where speech-VAD dropped).
+    loud_f_floor = vocal_floors(levels_db[:n])[0] if (levels_db and n > 0) else -28.0
+    act_frames = (
+        [
+            f
+            for f in range(f0, f1)
+            if active[f] or (bool(levels_db) and levels_db[f] >= loud_f_floor)
+        ]
+        if n > 0
+        else []
+    )
     if len(act_frames) >= max(4, k_words * 2):
         timeline = [f * frame_s for f in act_frames]
     else:
@@ -699,17 +704,59 @@ def repair_prosody_and_cutoffs(
                     qrun = 0
                     breath_end: int | None = None
                     for f in range(fa, fb):
-                        if (not active[f]) or levels_db[f] < dip_floor:
+                        if levels_db[f] < dip_floor:
                             qrun += 1
                             if qrun >= min_breath_f:
                                 breath_end = f + 1
-                        elif breath_end is not None and active[f] and levels_db[f] >= loud_floor:
+                        elif breath_end is not None and levels_db[f] >= loud_floor:
                             cand_s = round(f * frame_s, 3)
                             if float(nxt_ws[0].start) - cand_s >= 0.14:  # type: ignore[arg-type]
                                 nxt_ws[0].start = cand_s
                             break
                         else:
                             qrun = 0
+
+    # Step B2: Uncram lines compressed >6.3 w/s or median word dur <105ms into open neighbour audio.
+    for li, ln in enumerate(lines):
+        ws_t = [
+            w
+            for w in ln.words
+            if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+        ]
+        if len(ws_t) < 3:
+            continue
+        s0, e1 = target_windows.get(li, (float(ws_t[0].start), float(ws_t[-1].end)))  # type: ignore[arg-type]
+        span = max(1e-3, e1 - s0)
+        durs_t = [float(w.end) - float(w.start) for w in ws_t]  # type: ignore[arg-type]
+        if (len(ws_t) / span) > 6.3 or statistics.median(durs_t) < 0.105:
+            prev_ends = [
+                float(w.end) for prev in lines[:li] for w in prev.words if w.end is not None
+            ]
+            nxt_starts = [
+                float(w.start) for nxt in lines[li + 1 :] for w in nxt.words if w.start is not None
+            ]
+            lo_lim = (prev_ends[-1] + 0.04) if prev_ends else 0.0
+            hi_lim = (nxt_starts[0] - 0.04) if nxt_starts else n * frame_s
+            need = max(0.22 * len(ws_t), sum(estimate_syllables(w.text) for w in ws_t) * 0.20)
+            if e1 - s0 < need:
+                # Expand forward across voiced audio first, then backward if needed.
+                f_end = min(n, int(round(e1 / frame_s)))
+                f_cap = min(n, int(round(min(hi_lim, s0 + need * 1.4) / frame_s)))
+                while f_end < f_cap and (active[f_end] or levels_db[f_end] >= breath_floor):
+                    f_end += 1
+                e1 = max(e1, min(hi_lim, f_end * frame_s))
+                if e1 - s0 < need and s0 > lo_lim:
+                    f_st = max(0, int(round(s0 / frame_s)))
+                    f_lo_cap = max(0, int(round(max(lo_lim, e1 - need * 1.3) / frame_s)))
+                    while f_st > f_lo_cap and (
+                        active[f_st - 1] or levels_db[f_st - 1] >= breath_floor
+                    ):
+                        f_st -= 1
+                    s0 = min(s0, max(lo_lim, f_st * frame_s))
+                if e1 - s0 < need:
+                    e1 = min(hi_lim, max(e1, s0 + need))
+            target_windows[li] = (s0, e1)
+            repaired_lines.add(li)
 
     # Step C: Compute per-line prosody penalties and parallel chorus sibling priors.
     penalties = {

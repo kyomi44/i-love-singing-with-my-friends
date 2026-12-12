@@ -344,3 +344,171 @@ def transcribe_or_verify_lyrics(
         cleaned = reconcile_verified_with_official(cleaned, draft_lyrics)
     kind = "lrc" if is_lrc(cleaned) else "txt"
     return cleaned, kind, f"gemini:{mode}:{model}"
+
+
+def _encode_clip_mp3(vocals_wav: Path, start_s: float, end_s: float) -> bytes:
+    with tempfile.TemporaryDirectory() as td:
+        mp3 = Path(td) / "clip.mp3"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{max(0.0, start_s):.3f}",
+                "-to",
+                f"{end_s:.3f}",
+                "-i",
+                str(vocals_wav),
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-b:a",
+                "64k",
+                str(mp3),
+            ],
+            check=True,
+        )
+        return mp3.read_bytes()
+
+
+def _format_lrc_ts(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    mm = int(sec // 60)
+    ss = sec - mm * 60
+    return f"[{mm:02d}:{ss:05.2f}]"
+
+
+def fill_uncovered_vocal_spans(
+    vocals_wav: Path,
+    meta: SongMeta,
+    uncovered_windows: list[tuple[float, float, str, str]],
+    current_lrc: str,
+    *,
+    model: str = "gemini-3.5-flash",
+    api_key_env: str = "GEMINI_API_KEY",
+    timeout: float = 120.0,
+) -> tuple[str, int]:
+    """Second-pass targeted Gemini check over uncovered loud vocal windows (`>= 2.4s`).
+
+    `uncovered_windows` is a list of `(t0, t1, prev_line_text, next_line_text)`.
+    Sends all cropped clips in a single structured-JSON Gemini call and inserts any genuinely sung
+    words, ad-libs, or vocalizations ('Ooh, ooh', 'Ah, yeah', missing shoegaze verses) into the LRC
+    without disturbing existing verified lines. Returns `(updated_lrc, added_line_count)`.
+    """
+    import json as _json
+
+    if not uncovered_windows:
+        return current_lrc, 0
+    api_key = os.environ.get(api_key_env, "").strip()
+    if not api_key:
+        return current_lrc, 0
+
+    parts: list[dict] = [
+        {
+            "text": (
+                f"You are auditing {len(uncovered_windows)} unaligned vocal clip(s) from the "
+                f"isolated vocal stem of {meta.artist} — {meta.title} (language: {meta.language}).\n"
+                "For each clip, listen carefully and report ONLY lines that are genuinely sung or "
+                "vocalized aloud inside that clip (missed lyric lines, live ad-libs, or audible "
+                "sung vocalizations like 'Ooh, ooh', 'Ah, ah', 'Mmm').\n"
+                "Rules:\n"
+                "1. `offset_s` is seconds from the START of that clip (`0.0` .. clip duration).\n"
+                "2. Do NOT repeat `prev_line` or `next_line` if you only hear a 0.2s tail/pickup "
+                "at the clip edge; DO transcribe it if the singer genuinely sings a full repeated "
+                "phrase inside the clip.\n"
+                "3. If a clip contains only instrumental bleed, room noise, crowd cheering, or "
+                'unvoiced breath with no singing, return `"lines": []` for that clip.\n'
+                '4. Return strict JSON: `{"clips": [{"id": 1, "lines": [{"offset_s": 0.2, "text": "..."}]}]}`.'
+            )
+        }
+    ]
+
+    clip_meta: list[tuple[int, float, float, str, str]] = []
+    for idx, (t0, t1, prev_txt, nxt_txt) in enumerate(uncovered_windows, start=1):
+        c0 = max(0.0, t0 - 0.15)
+        c1 = max(c0 + 0.5, t1 + 0.15)
+        mp3 = _encode_clip_mp3(vocals_wav, c0, c1)
+        clip_meta.append((idx, c0, c1, prev_txt, nxt_txt))
+        parts.append(
+            {
+                "text": (
+                    f"\n--- CLIP {idx} (duration {c1 - c0:.2f}s; song time {c0:.1f}s–{c1:.1f}s; "
+                    f"prev_line={prev_txt!r}; next_line={nxt_txt!r}) ---"
+                )
+            }
+        )
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": "audio/mpeg",
+                    "data": base64.b64encode(mp3).decode("ascii"),
+                }
+            }
+        )
+
+    url = f"{GEMINI_API_BASE}/{model}:generateContent"
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    resp = httpx.post(url, params={"key": api_key}, json=payload, timeout=timeout)
+    if resp.status_code != 200:
+        log.warning("Gemini uncovered-span fill HTTP %d: %s", resp.status_code, resp.text[:200])
+        return current_lrc, 0
+    try:
+        raw_txt = "".join(
+            p.get("text", "") for p in resp.json()["candidates"][0]["content"]["parts"]
+        )
+        parsed = _json.loads(raw_txt)
+        clips_out = {int(c["id"]): c.get("lines", []) for c in parsed.get("clips", [])}
+    except Exception as exc:
+        log.warning("Could not parse Gemini uncovered-span JSON: %s", exc)
+        return current_lrc, 0
+
+    # Parse existing timestamped LRC entries
+    entries: list[tuple[float, str]] = []
+    for raw_ln in current_lrc.splitlines():
+        m = LRC_PREFIX_RE.match(raw_ln.strip())
+        if not m:
+            continue
+        ts_block, body = m.group(1), m.group(2).strip()
+        if not body:
+            continue
+        tm = re.search(r"\[(\d{1,2}):(\d{2}(?:[.:]\d{1,3})?)\]", ts_block)
+        if tm:
+            t_val = int(tm.group(1)) * 60.0 + float(tm.group(2).replace(":", "."))
+            entries.append((t_val, body))
+
+    def _norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+    added = 0
+    for cid, c0, c1, prev_txt, nxt_txt in clip_meta:
+        dur = c1 - c0
+        for item in clips_out.get(cid, []):
+            txt = str(item.get("text", "")).strip()
+            txt = re.sub(r"^\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s*", "", txt).strip()
+            if not txt or txt.upper() in ("NONE", "SILENT", "[SILENT]", "[INSTRUMENTAL]"):
+                continue
+            off = max(0.0, min(dur - 0.1, float(item.get("offset_s", 0.0))))
+            abs_t = c0 + off
+            # Guard tiny edge echoes duplicating immediate neighbour lines
+            nt = _norm(txt)
+            if not nt:
+                continue
+            if dur < 4.5 and (nt == _norm(prev_txt) and off < 0.7):
+                continue
+            if dur < 4.5 and (nt == _norm(nxt_txt) and (dur - off) < 0.9):
+                continue
+            entries.append((round(abs_t, 2), txt))
+            added += 1
+
+    if added == 0:
+        return current_lrc, 0
+    entries.sort(key=lambda pair: pair[0])
+    merged_lrc = "\n".join(f"{_format_lrc_ts(t)} {body}" for t, body in entries) + "\n"
+    return merged_lrc, added

@@ -489,7 +489,11 @@ def repair_pileups(
             if has_line_bound:
                 b_lo, b_hi = line_bounds[base_li]  # type: ignore[index]
                 min_lo = max(min_lo, b_lo)
-                if next_good is None or (j < n and flat[j][0] > base_li):
+                # Only clamp to `b_hi` when `b_hi - min_lo` actually has physical room (`<= 5.8 w/s`);
+                # otherwise let a cramped LRC ceiling expand into open audio before `next_good`.
+                if (next_good is None or (j < n and flat[j][0] > base_li)) and (
+                    b_hi - min_lo >= need
+                ):
                     max_hi = min(max_hi, b_hi)
             hi = min(max_hi, max(hi, lo + need))
             if hi - lo < need and lo > min_lo:

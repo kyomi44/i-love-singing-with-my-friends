@@ -46,11 +46,19 @@ def fit_to_voicing(
     has_levels = levels_db is not None and len(levels_db) == n
     has_onsets = onset_strength is not None and len(onset_strength) == n
 
-    # 1. Trim padding outside active singing.
+    # 1. Trim padding outside active singing (keeping loud raspy/belted frames where speech-VAD drops).
+    loud_trim_floor = -26.0
+    if has_levels:
+        ranked_lv = sorted(levels_db)  # type: ignore[arg-type]
+        loud_trim_floor = max(-29.0, ranked_lv[min(n - 1, int(0.95 * n))] - 13.5)
     for w in words:
         a = max(0, int(w.start / frame_s))  # type: ignore[operator]
         b = min(n, int(round(w.end / frame_s)))  # type: ignore[operator]
-        idx = [f for f in range(a, b) if active[f] or voicing[f]]
+        idx = [
+            f
+            for f in range(a, b)
+            if active[f] or voicing[f] or (has_levels and levels_db[f] >= loud_trim_floor)  # type: ignore[index]
+        ]
         if idx:
             w.start = max(w.start, idx[0] * frame_s)  # type: ignore[type-var]
             w.end = min(w.end, (idx[-1] + 1) * frame_s)  # type: ignore[type-var]
