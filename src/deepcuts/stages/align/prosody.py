@@ -213,14 +213,24 @@ def line_prosody_defects(
             tok in UNSTRESSED_FUNCTION_WORDS
             and j < len(ws) - 1
             and not w.text.rstrip().endswith((",", ";", ":", "—"))
-            and wd >= 1.25
+            and wd >= 1.15
         ):
             min_content = min(
                 (durs[k] for k in range(len(ws)) if k != j and is_content_word(ws[k].text)),
                 default=9.0,
             )
             is_singable_pronoun = tok in ("i", "i'm", "you", "my", "me")
-            if min_content <= 0.24 or (not is_singable_pronoun and wd >= 1.35):
+            bloated_fns = sum(
+                1
+                for k in range(len(ws) - 1)
+                if normalize_lyric_token(ws[k].text) in UNSTRESSED_FUNCTION_WORDS
+                and durs[k] >= 1.15
+            )
+            if (
+                (min_content <= 0.24 and wd >= 1.25)
+                or (not is_singable_pronoun and wd >= 1.15)
+                or (len(ws) >= 5 and bloated_fns >= 2)
+            ):
                 defects.append(
                     (
                         "melisma_steal",
@@ -897,22 +907,123 @@ def enforce_acoustic_bar_invariants(
         ns = [float(w.start) for nx in lines[li + 1 :] for w in nx.words if w.start is not None]
         return (pe[-1] + 0.04 if pe else 0.0), (ns[0] - 0.04 if ns else n * frame_s)
 
-    # 1. Fix split_line (>4s / >8s intra-line gap)
+    # 0. Anchor-lock pure non-lexical vocalization lines ("Oh", "Ooh, ooh", "Mm, ooh", "Ah")
+    # onto their anchored loud vocal stem islands so lexical aligners (Qwen3) never fling an
+    # intro/outro vocalization 20-35s away or pile consecutive vocalization bars together.
+    import math as _math
+
+    from deepcuts.models import Word as _Word
+
+    for li, ln in enumerate(lines):
+        ws = [w for w in ln.words if w.start is not None and w.end is not None]
+        if not ws or ln.anchor is None or not all(is_nonlexical_word(w.text) for w in ws):
+            continue
+        prev_ends = [float(w.end) for p in lines[:li] for w in p.words if w.end is not None]
+        lo_lim = prev_ends[-1] + 0.05 if prev_ends else 0.0
+        # For the upper bound, look ahead past consecutive non-lexical siblings using their anchors
+        # so piled-up non-lexical starts don't block seating onto the anchored vocal island.
+        hi_lim = n * frame_s
+        for lj in range(li + 1, len(lines)):
+            nxt = lines[lj]
+            nxt_ws = [w for w in nxt.words if w.start is not None and w.end is not None]
+            nxt_nonlex = bool(nxt_ws) and all(is_nonlexical_word(w.text) for w in nxt_ws)
+            if nxt_nonlex and nxt.anchor is not None and float(nxt.anchor) > float(ln.anchor) + 0.8:
+                hi_lim = min(hi_lim, float(nxt.anchor) - 0.05)
+                break
+            if nxt_ws and not nxt_nonlex:
+                hi_lim = min(hi_lim, float(nxt_ws[0].start) - 0.05)
+                break
+        anc = float(ln.anchor)
+        search_lo = max(lo_lim, anc - 0.75)
+        search_hi = min(hi_lim, max(search_lo + 0.5, anc + 16.0))
+        if search_hi <= search_lo + 0.4:
+            continue
+        fa = max(0, int(search_lo / frame_s))
+        fb = min(n, int(round(search_hi / frame_s)))
+        loud_frames = [f for f in range(fa, fb) if levels_db[f] >= loud_floor]
+        if len(loud_frames) * frame_s < 0.45:
+            continue
+        # Walk forward from the first loud frame near anchor until a >=0.55s breath/silence gap
+        isl_s_f = loud_frames[0]
+        # Include gentle breath onset up to 0.25s before first loud frame
+        while (
+            isl_s_f > fa
+            and levels_db[isl_s_f - 1] >= breath_floor
+            and (loud_frames[0] - isl_s_f) * frame_s < 0.25
+        ):
+            isl_s_f -= 1
+        max_gap_f = max(2, int(round(0.55 / frame_s)))
+        isl_e_f = isl_s_f
+        gap_run = 0
+        for f in range(isl_s_f, fb):
+            if levels_db[f] >= breath_floor:
+                isl_e_f = f + 1
+                gap_run = 0
+            else:
+                gap_run += 1
+                if gap_run >= max_gap_f and (isl_e_f - isl_s_f) * frame_s >= 1.2:
+                    break
+        isl_s = round(max(lo_lim, isl_s_f * frame_s), 3)
+        isl_e = round(min(hi_lim, max(isl_s + 0.4, isl_e_f * frame_s)), 3)
+        isl_dur = isl_e - isl_s
+        cur_s = float(ws[0].start)  # type: ignore[arg-type]
+        cur_e = float(ws[-1].end)  # type: ignore[arg-type]
+        ov = max(0.0, min(cur_e, isl_e) - max(cur_s, isl_s))
+        if abs(cur_s - isl_s) > 1.5 or ov < 0.65 * isl_dur:
+            needed = max(len(ln.words), int(_math.ceil(isl_dur / 5.5)))
+            if needed > len(ln.words):
+                base = ln.words[-1].text.rstrip(",.;:!?")
+                for k in range(len(ln.words)):
+                    if not ln.words[k].text.endswith(","):
+                        ln.words[k].text = ln.words[k].text.rstrip(",.;:!?") + ","
+                while len(ln.words) < needed:
+                    tok = base.lower() + ("," if len(ln.words) + 1 < needed else "")
+                    ln.words.append(_Word(text=tok, start=isl_s, end=isl_e, confidence=0.75))
+            step_t = isl_dur / len(ln.words)
+            for k, w in enumerate(ln.words):
+                ws_k = round(isl_s + k * step_t, 3)
+                we_k = round(
+                    isl_e
+                    if k + 1 == len(ln.words)
+                    else min(isl_e, isl_s + (k + 1) * step_t - 0.03),
+                    3,
+                )
+                w.start = ws_k
+                w.end = max(round(ws_k + 0.08, 3), we_k)
+                w.confidence = 0.75
+            ln.anchor = round(isl_s, 2)
+            touched += 1
+
+    # 1. Fix split_line (>4s / >8s intra-line gap) and severe intra_voiced_hole (>=1.0s)
     for li, ln in enumerate(lines):
         ws = [w for w in ln.words if w.start is not None and w.end is not None]
         if len(ws) < 2:
             continue
         eff_gap = 8.0 if all(is_nonlexical_word(w.text) for w in ws) else 4.0
-        if any(
+        has_split = any(
             float(b.start) - float(a.end) > eff_gap  # type: ignore[arg-type]
             for a, b in zip(ws, ws[1:], strict=False)
-        ):
+        )
+        if has_split:
             lo_lim, hi_lim = _bounds_around(li)
-            # Cluster around median word midpoint
             mids = sorted((float(w.start) + float(w.end)) * 0.5 for w in ws)  # type: ignore[arg-type]
             med_t = mids[len(mids) // 2]
             w0 = max(lo_lim, med_t - 2.0)
             w1 = min(hi_lim, max(w0 + 0.8, med_t + 2.5))
+            realign_words_with_prosody(
+                ws, w0, w1, energy_active, levels_db, onset_strength, frame_s
+            )
+            touched += 1
+            continue
+        defects = line_prosody_defects(
+            ws, energy_active, levels_db, frame_s, loud_floor=loud_floor, breath_floor=breath_floor
+        )
+        if any(code == "intra_voiced_hole" for code, _ in defects) and not all(
+            is_nonlexical_word(w.text) for w in ws
+        ):
+            lo_lim, hi_lim = _bounds_around(li)
+            w0 = max(lo_lim, float(ws[0].start))  # type: ignore[arg-type]
+            w1 = min(hi_lim, float(ws[-1].end))  # type: ignore[arg-type]
             realign_words_with_prosody(
                 ws, w0, w1, energy_active, levels_db, onset_strength, frame_s
             )

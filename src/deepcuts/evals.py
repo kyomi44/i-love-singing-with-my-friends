@@ -404,7 +404,11 @@ def evaluate_song(song: SongDir, spec: GoldenSpec, *, check_stems: bool = True) 
         if stems.karaoke.exists() and stems.instrumental.exists():
             issues.extend(check_stem_leakage(stems, aln.lines))
         if stems.vocals.exists():
-            issues.extend(_check_song_uncovered_vocals(stems.vocals, aln.lines))
+            issues.extend(
+                _check_song_uncovered_vocals(
+                    stems.vocals, aln.lines, non_vocal_spans=aln.non_vocal_spans
+                )
+            )
 
     line_results: list[LineCheckResult] = []
     for gl in spec.lines:
@@ -463,10 +467,13 @@ def check_uncovered_vocals(
     frame_s: float,
     *,
     min_gap_s: float = 2.2,
+    error_gap_s: float = 3.5,
     pad_s: float = 0.25,
+    non_vocal_spans: list[tuple[float, float]] | None = None,
 ) -> list[HealthIssue]:
     """Flag loud sung vocal stretches (`>= min_gap_s`) that have zero aligned lyric words over them
     (e.g. an un-transcribed post-line ad-lib like 'yeah' or a missing outro verse).
+    Sustained shining vocal bars `>= error_gap_s` default to blocking `severity="error"`.
     """
     n = min(len(active), len(levels_db))
     if n == 0 or frame_s <= 0 or not lines:
@@ -477,6 +484,11 @@ def check_uncovered_vocals(
 
     covered = [False] * n
     pad_f = max(1, int(round(pad_s / frame_s)))
+    for b0, b1 in non_vocal_spans or []:
+        f0 = max(0, int(float(b0) / frame_s) - pad_f)
+        f1 = min(n, int(round(float(b1) / frame_s)) + pad_f)
+        for f in range(f0, f1):
+            covered[f] = True
     timed_lines = [
         (i, ln.start, ln.end)
         for i, ln in enumerate(lines)
@@ -535,12 +547,13 @@ def check_uncovered_vocals(
                 if timed_lines
                 else 0
             )
+            sev: Literal["error", "warn"] = "error" if dur >= error_gap_s else "warn"
             issues.append(
                 HealthIssue(
                     "uncovered_vocals",
                     nearest_idx,
                     f"{dur:.1f}s of unaligned singing at {t0:.1f}–{t1:.1f}s (missing ad-lib or verse?)",
-                    severity="warn",
+                    severity=sev,
                 )
             )
     return issues
@@ -551,16 +564,24 @@ def find_uncovered_vocal_windows(
     lines: list[Line],
     *,
     min_gap_s: float = 2.3,
-    merge_within_s: float = 1.8,
+    merge_within_s: float = 0.35,
+    max_window_s: float = 10.0,
+    non_vocal_spans: list[tuple[float, float]] | None = None,
 ) -> list[tuple[float, float, str, str]]:
-    """Return merged `(t0, t1, prev_line_text, next_line_text)` windows of loud uncovered singing
-    (including multi-second pre-line onset gaps >=2.0s) for targeted 2nd-pass Gemini verification.
+    """Return per-island `(t0, t1, prev_line_text, next_line_text)` windows of loud uncovered singing
+    (splitting multi-phrase `> max_window_s` stretches at local energy troughs) for targeted 2nd-pass
+    Gemini verification.
     """
     from deepcuts.stages.align.islands import extract_vocal_features
 
     feats = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
     raw_issues = check_uncovered_vocals(
-        lines, feats.active, feats.levels_db, feats.frame_s, min_gap_s=min_gap_s
+        lines,
+        feats.active,
+        feats.levels_db,
+        feats.frame_s,
+        min_gap_s=min_gap_s,
+        non_vocal_spans=non_vocal_spans,
     )
     spans: list[tuple[float, float]] = []
     for iss in raw_issues:
@@ -583,10 +604,27 @@ def find_uncovered_vocal_windows(
     merged: list[tuple[float, float]] = [spans[0]]
     for s, e in spans[1:]:
         ps, pe = merged[-1]
-        if s <= pe + merge_within_s and (max(pe, e) - ps) <= 28.0:
+        if s <= pe + merge_within_s and (max(pe, e) - ps) <= max_window_s:
             merged[-1] = (ps, max(pe, e))
         else:
             merged.append((s, e))
+
+    # Split any continuous >max_window_s vocal pad at its deepest local dB dip every ~7-9s
+    split_spans: list[tuple[float, float]] = []
+    n_f = len(feats.levels_db)
+    for s, e in merged:
+        cur = s
+        while e - cur > max_window_s + 1.0:
+            lo_f = max(0, int((cur + 5.0) / feats.frame_s))
+            hi_f = min(n_f, int((cur + max_window_s) / feats.frame_s))
+            if hi_f > lo_f + 2:
+                dip_f = min(range(lo_f, hi_f), key=lambda f: feats.levels_db[f])
+                cut = round(dip_f * feats.frame_s, 2)
+            else:
+                cut = round(cur + 7.5, 2)
+            split_spans.append((cur, cut))
+            cur = round(cut + 0.05, 2)
+        split_spans.append((cur, e))
 
     timed_lines = [
         (float(ln.start), float(ln.end), ln.text)
@@ -594,7 +632,7 @@ def find_uncovered_vocal_windows(
         if ln.start is not None and ln.end is not None
     ]
     out: list[tuple[float, float, str, str]] = []
-    for s, e in merged:
+    for s, e in split_spans:
         prev_txt = ""
         nxt_txt = ""
         for ls, le, txt in timed_lines:
@@ -606,11 +644,22 @@ def find_uncovered_vocal_windows(
     return out
 
 
-def _check_song_uncovered_vocals(vocals_wav: Path, lines: list[Line]) -> list[HealthIssue]:
+def _check_song_uncovered_vocals(
+    vocals_wav: Path,
+    lines: list[Line],
+    *,
+    non_vocal_spans: list[tuple[float, float]] | None = None,
+) -> list[HealthIssue]:
     from deepcuts.stages.align.islands import extract_vocal_features
 
     feats = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
-    issues = check_uncovered_vocals(lines, feats.active, feats.levels_db, feats.frame_s)
+    issues = check_uncovered_vocals(
+        lines,
+        feats.active,
+        feats.levels_db,
+        feats.frame_s,
+        non_vocal_spans=non_vocal_spans,
+    )
     issues.extend(check_late_line_onsets(lines, feats.active, feats.levels_db, feats.frame_s))
     issues.extend(check_prosody_and_cutoffs(lines, feats.active, feats.levels_db, feats.frame_s))
     return issues
@@ -638,7 +687,12 @@ def check_prosody_and_cutoffs(
         for code, detail in line_prosody_defects(
             ln.words, active, levels_db, frame_s, loud_floor=lf, breath_floor=bf
         ):
-            issues.append(HealthIssue(code, i, detail, severity="warn"))  # type: ignore[arg-type]
+            sev: Literal["error", "warn"] = "warn"
+            if code == "intra_voiced_hole":
+                m_loud = re.search(r"\((\d+(?:\.\d+)?)s loud singing\)", detail)
+                if m_loud and float(m_loud.group(1)) >= 1.0:
+                    sev = "error"
+            issues.append(HealthIssue(code, i, detail, severity=sev))  # type: ignore[arg-type]
     for li, _tail_end, detail in detect_early_line_cutoffs(lines, active, levels_db, frame_s):
         issues.append(HealthIssue("early_line_cutoff", li, detail, severity="error"))
     return issues

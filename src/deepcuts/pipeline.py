@@ -177,10 +177,13 @@ class Pipeline:
 
         if not lyrics.path or not lyrics.path.exists():
             return None
-        windows = find_uncovered_vocal_windows(stems.vocals, aln.lines)
+        windows = find_uncovered_vocal_windows(
+            stems.vocals, aln.lines, non_vocal_spans=aln.non_vocal_spans
+        )
         if not windows:
             return None
         cur_text = lyrics.path.read_text(encoding="utf-8")
+        bleed_spans: list[tuple[float, float]] = list(aln.non_vocal_spans)
         with self._step(f"Checking {len(windows)} uncovered vocal span(s) (Gemini 2nd pass)"):
             updated_lrc, added = fill_uncovered_vocal_spans(
                 stems.vocals,
@@ -189,7 +192,11 @@ class Pipeline:
                 cur_text,
                 model=self.cfg.lyrics.gemini_model,
                 api_key_env=self.cfg.lyrics.gemini_api_key_env,
+                bleed_spans_out=bleed_spans,
             )
+        if bleed_spans != aln.non_vocal_spans:
+            aln.non_vocal_spans = bleed_spans
+            song.save_alignment(aln)
         base_src = (song.lyrics_source() or "gemini:verify").removesuffix(":filled")
         new_src = f"{base_src}:filled"
         if added <= 0:

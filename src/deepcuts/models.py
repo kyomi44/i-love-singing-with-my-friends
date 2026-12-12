@@ -88,6 +88,8 @@ class Alignment(BaseModel):
     strategy: str
     lrc_offset: float | None = None
     """Estimated (audio - LRC) offset in seconds, when synced lyrics were used as anchors."""
+    non_vocal_spans: list[tuple[float, float]] = Field(default_factory=list)
+    """Verified non-vocal stem bleed spans (e.g. applause, harmonica bleed) in vocals.wav."""
 
 
 class Overrides(BaseModel):

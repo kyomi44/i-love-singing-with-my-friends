@@ -183,3 +183,50 @@ def test_fit_to_voicing_does_not_stretch_function_word_across_continuous_vowel()
     fit_to_voicing([ln], active, None, frame_s, levels_db=levels)
     # "you" is an unstressed function word before unbroken active singing: must NOT swallow [1.55, 3.40]
     assert (ln.words[1].end - ln.words[1].start) <= 0.50  # type: ignore[operator]
+
+
+def test_shining_uncovered_vocal_bars_are_blocking_errors_and_anchor_locked() -> None:
+    from deepcuts.evals import check_uncovered_vocals
+    from deepcuts.stages.align.prosody import enforce_acoustic_bar_invariants
+
+    frame_s = 0.02
+    n = int(35.0 / frame_s)
+    active = [False] * n
+    levels = [-60.0] * n
+    onsets = [0.0] * n
+    # Intro vocalization island [1.0, 10.5] (9.5s unbroken belt) + verse [25.0, 29.0]
+    for f in range(int(1.0 / frame_s), int(10.5 / frame_s)):
+        active[f] = True
+        levels[f] = -10.0
+    for f in range(int(25.0 / frame_s), int(29.0 / frame_s)):
+        active[f] = True
+        levels[f] = -10.0
+
+    # Qwen3 flung [00:01.00] "Oh" forward to [22.0, 23.0], leaving [1.0, 10.5] shining dark
+    l1 = Line(anchor=1.0, words=[Word(text="Oh", start=22.0, end=23.0, confidence=0.3)])
+    l2 = Line(
+        anchor=25.0,
+        words=[
+            Word(text="In", start=25.0, end=25.4, confidence=0.9),
+            Word(text="the", start=25.4, end=25.7, confidence=0.9),
+            Word(text="water", start=25.7, end=29.0, confidence=0.9),
+        ],
+    )
+    lines = [l1, l2]
+
+    unc = check_uncovered_vocals(lines, active, levels, frame_s)
+    assert any(x.code == "uncovered_vocals" and x.severity == "error" for x in unc)
+
+    # Verified bleed exemption masks out non-vocal bleed spans cleanly
+    unc_bleed = check_uncovered_vocals(
+        lines, active, levels, frame_s, non_vocal_spans=[(1.0, 10.5)]
+    )
+    assert unc_bleed == []
+
+    # Anchor-locked invariant seats l1 onto [1.0, 10.5] and splits >5.5s "Oh" -> "Oh, oh"
+    enforce_acoustic_bar_invariants(lines, active, levels, onsets, frame_s)
+    assert len(l1.words) == 2
+    assert l1.start is not None and abs(l1.start - 1.0) <= 0.25
+    assert l1.end is not None and abs(l1.end - 10.5) <= 0.25
+    assert check_uncovered_vocals(lines, active, levels, frame_s) == []
+    assert check_alignment(lines) == []

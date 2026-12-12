@@ -382,6 +382,27 @@ def _format_lrc_ts(sec: float) -> str:
     return f"[{mm:02d}:{ss:05.2f}]"
 
 
+def _expand_long_nonlexical_text(txt: str, span_s: float) -> str:
+    """Repeat a single sustained non-lexical vocalization ('Oh' -> 'Oh, oh') when its unbroken
+    belt exceeds 5.6s so every aligned word stays <= 5.8s without hitting the 6s runaway cap.
+    """
+    import math
+
+    from deepcuts.stages.align.matching import is_nonlexical_word
+
+    words = txt.split()
+    if not words or not all(is_nonlexical_word(w) for w in words):
+        return txt
+    needed = max(len(words), int(math.ceil(max(0.5, span_s) / 5.4)))
+    if needed <= len(words):
+        return txt
+    base = words[-1].rstrip(",.;:!?")
+    out = [w.rstrip(",") for w in words]
+    while len(out) < needed:
+        out.append(base.lower())
+    return ", ".join(out)
+
+
 def fill_uncovered_vocal_spans(
     vocals_wav: Path,
     meta: SongMeta,
@@ -391,13 +412,15 @@ def fill_uncovered_vocal_spans(
     model: str = "gemini-3.5-flash",
     api_key_env: str = "GEMINI_API_KEY",
     timeout: float = 120.0,
+    bleed_spans_out: list[tuple[float, float]] | None = None,
 ) -> tuple[str, int]:
-    """Second-pass targeted Gemini check over uncovered loud vocal windows (`>= 2.4s`).
+    """Second-pass targeted Gemini check over uncovered loud vocal islands.
 
     `uncovered_windows` is a list of `(t0, t1, prev_line_text, next_line_text)`.
-    Sends all cropped clips in a single structured-JSON Gemini call and inserts any genuinely sung
-    words, ad-libs, or vocalizations ('Ooh, ooh', 'Ah, yeah', missing shoegaze verses) into the LRC
-    without disturbing existing verified lines. Returns `(updated_lrc, added_line_count)`.
+    Sends all cropped clips in a single structured-JSON Gemini call, inserts any genuinely sung
+    words, ad-libs, or vocalizations ('Ooh, ooh', 'Ah, ah', missing verses) into the LRC, and
+    records any verified non-vocal stem bleed (applause, harmonica/instrument bleed) into
+    `bleed_spans_out` when provided. Returns `(updated_lrc, added_line_count)`.
     """
     import json as _json
 
@@ -412,27 +435,24 @@ def fill_uncovered_vocal_spans(
             "text": (
                 f"You are auditing {len(uncovered_windows)} unaligned vocal clip(s) from the "
                 f"isolated vocal stem of {meta.artist} — {meta.title} (language: {meta.language}).\n"
-                "For each clip, listen carefully and report ONLY lines that are genuinely sung or "
-                "vocalized aloud inside that clip (missed lyric lines, live ad-libs, or audible "
-                "sung vocalizations like 'Ooh, ooh', 'Ah, ah', 'Mmm').\n"
+                "For each clip, listen carefully and classify `kind` as either:\n"
+                "- `\"sung\"`: human singing, humming, ad-libs, or sustained vocalizations ('Oh', 'Ooh', 'Ah', 'Mmm', 'Yeah', or missed lyrics).\n"
+                '- `"bleed"`: ONLY instrumental bleed (harmonica, guitar, synth, sax, piano), audience applause/cheering, room noise, or unvoiced breath with ZERO singing.\n'
                 "Rules:\n"
-                "1. `offset_s` is seconds from the START of that clip (`0.0` .. clip duration).\n"
-                "2. Do NOT repeat `prev_line` or `next_line` if you only hear a 0.2s tail/pickup "
-                "at the clip edge; DO transcribe it if the singer genuinely sings a full repeated "
-                "phrase inside the clip.\n"
-                "3. If a clip contains only instrumental bleed, room noise, crowd cheering, or "
-                'unvoiced breath with no singing, return `"lines": []` for that clip.\n'
-                '4. Return strict JSON: `{"clips": [{"id": 1, "lines": [{"offset_s": 0.2, "text": "..."}]}]}`.'
+                "1. For `sung` clips, provide every distinct sung phrase with `offset_s` and `end_s` in seconds from the START of that clip (`0.0` .. clip duration).\n"
+                "2. Do NOT repeat `prev_line` or `next_line` if you only hear a <=0.3s tail/pickup at the clip edge; DO transcribe it if the singer genuinely sings a full phrase or sustained vocalization inside the clip.\n"
+                '3. For `bleed` clips, return `"kind": "bleed", "lines": []`.\n'
+                '4. Return strict JSON: `{"clips": [{"id": 1, "kind": "sung", "lines": [{"offset_s": 0.1, "end_s": 6.4, "text": "..."}]}]}`.'
             )
         }
     ]
 
-    clip_meta: list[tuple[int, float, float, str, str]] = []
+    clip_meta: list[tuple[int, float, float, float, float, str, str]] = []
     for idx, (t0, t1, prev_txt, nxt_txt) in enumerate(uncovered_windows, start=1):
         c0 = max(0.0, t0 - 0.15)
         c1 = max(c0 + 0.5, t1 + 0.15)
         mp3 = _encode_clip_mp3(vocals_wav, c0, c1)
-        clip_meta.append((idx, c0, c1, prev_txt, nxt_txt))
+        clip_meta.append((idx, t0, t1, c0, c1, prev_txt, nxt_txt))
         parts.append(
             {
                 "text": (
@@ -464,7 +484,7 @@ def fill_uncovered_vocal_spans(
             p.get("text", "") for p in resp.json()["candidates"][0]["content"]["parts"]
         )
         parsed = _json.loads(raw_txt)
-        clips_out = {int(c["id"]): c.get("lines", []) for c in parsed.get("clips", [])}
+        clips_map = {int(c["id"]): c for c in parsed.get("clips", [])}
     except Exception as exc:
         log.warning("Could not parse Gemini uncovered-span JSON: %s", exc)
         return current_lrc, 0
@@ -487,25 +507,46 @@ def fill_uncovered_vocal_spans(
         return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
     added = 0
-    for cid, c0, c1, prev_txt, nxt_txt in clip_meta:
+    for cid, raw_t0, raw_t1, c0, c1, prev_txt, nxt_txt in clip_meta:
         dur = c1 - c0
-        for item in clips_out.get(cid, []):
+        c_obj = clips_map.get(cid, {})
+        kind = str(c_obj.get("kind", "sung")).lower()
+        c_lines = c_obj.get("lines", []) or []
+        if kind == "bleed" or not c_lines:
+            if kind == "bleed" and bleed_spans_out is not None:
+                bleed_spans_out.append((round(raw_t0, 2), round(raw_t1, 2)))
+            continue
+        clip_added = 0
+        for item in c_lines:
             txt = str(item.get("text", "")).strip()
             txt = re.sub(r"^\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s*", "", txt).strip()
-            if not txt or txt.upper() in ("NONE", "SILENT", "[SILENT]", "[INSTRUMENTAL]"):
+            if not txt or txt.upper() in (
+                "NONE",
+                "SILENT",
+                "[SILENT]",
+                "[INSTRUMENTAL]",
+                "BLEED",
+                "CROWD_OR_BLEED",
+            ):
                 continue
             off = max(0.0, min(dur - 0.1, float(item.get("offset_s", 0.0))))
+            end_off = max(off + 0.4, min(dur, float(item.get("end_s", dur))))
             abs_t = c0 + off
-            # Guard tiny edge echoes duplicating immediate neighbour lines
             nt = _norm(txt)
             if not nt:
+                continue
+            if any(_norm(eb) == nt and abs(et - abs_t) < 2.5 for et, eb in entries):
                 continue
             if dur < 4.5 and (nt == _norm(prev_txt) and off < 0.7):
                 continue
             if dur < 4.5 and (nt == _norm(nxt_txt) and (dur - off) < 0.9):
                 continue
+            txt = _expand_long_nonlexical_text(txt, end_off - off)
             entries.append((round(abs_t, 2), txt))
             added += 1
+            clip_added += 1
+        if clip_added == 0 and bleed_spans_out is not None and kind == "bleed":
+            bleed_spans_out.append((round(raw_t0, 2), round(raw_t1, 2)))
 
     if added == 0:
         return current_lrc, 0
