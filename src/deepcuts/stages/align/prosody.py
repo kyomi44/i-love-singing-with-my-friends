@@ -1,0 +1,784 @@
+"""Stage 3.6: Intra-bar singing prosody, early-cutoff tail absorption, and chorus self-consistency.
+
+Closes the four intra-bar failure modes that edge-only alignment checks miss:
+  1. Function-word melisma stealing & relative word squashing: e.g. unstressed "I" / "the" / "you"
+     freezing for 1.8-2.7s across a ballad melisma while a content word ("mine", "voice", "there")
+     collapses to 80-160ms.
+  2. Two-brain CTC poisoning & intra-bar voiced holes / dead-tail words: speech-trained CTC
+     emitting `<blank>` across a 2s held sung vowel and dumping the word onto a -28 dB breath tail.
+  3. Pre-breath early line cutoffs (the 0.6-3.0s post-line blind spot): a line ending 1.8s early
+     while continuous loud singing ("for yooooou") finishes before the breath pause.
+  4. Repeat / chorus parallel-bar inconsistency: using a song's own healthy chorus/verse twin as a
+     zero-label melodic duration prior to repair a drifted repeat bar.
+
+Pure Python (zero torch dependency) so it runs identically on CPU, Modal, and Cloud Run workers.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import statistics
+from collections.abc import Callable
+
+from deepcuts.models import Line, Word
+from deepcuts.stages.align.matching import is_nonlexical_word
+from deepcuts.stages.align.singability import estimate_syllables
+from deepcuts.text import is_alignable
+
+log = logging.getLogger(__name__)
+
+UNSTRESSED_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "i",
+        "i'm",
+        "i'll",
+        "i'd",
+        "i've",
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "for",
+        "with",
+        "so",
+        "if",
+        "or",
+        "and",
+        "as",
+        "be",
+        "is",
+        "it",
+        "it's",
+        "my",
+        "your",
+        "you",
+        "you're",
+        "you'd",
+        "that",
+        "that's",
+        "this",
+        "who",
+        "how",
+        "can",
+        "will",
+        "shall",
+        "than",
+        "do",
+        "but",
+    }
+)
+
+LEADING_INTERJECTIONS: frozenset[str] = frozenset(
+    {"oh", "ohh", "ooh", "ah", "ahh", "hey", "well", "yeah", "mm", "hm", "hmm"}
+)
+
+
+def normalize_lyric_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9']", "", text.lower())
+
+
+def is_unstressed_function_word(text: str) -> bool:
+    return normalize_lyric_token(text) in UNSTRESSED_FUNCTION_WORDS
+
+
+def is_content_word(text: str) -> bool:
+    tok = normalize_lyric_token(text)
+    return bool(tok) and tok not in UNSTRESSED_FUNCTION_WORDS and len(tok) >= 3
+
+
+def vocal_floors(levels_db: list[float]) -> tuple[float, float]:
+    """Return `(loud_floor_db, breath_floor_db)` calibrated to the stem's 95th-percentile level."""
+    if not levels_db:
+        return -28.0, -35.5
+    ranked = sorted(levels_db)
+    p95 = ranked[min(len(ranked) - 1, int(0.95 * len(ranked)))]
+    loud = max(-29.0, p95 - 13.5)
+    return loud, loud - 7.5
+
+
+def line_prosody_defects(
+    words: list[Word],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    *,
+    loud_floor: float | None = None,
+    breath_floor: float | None = None,
+) -> list[tuple[str, str]]:
+    """Return `(code, detail)` intra-bar prosody or acoustic defects for one line's words."""
+    ws = [
+        w
+        for w in words
+        if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+    ]
+    if len(ws) < 2 or frame_s <= 0:
+        return []
+    if all(is_nonlexical_word(w.text) for w in ws):
+        return []
+
+    toks = [normalize_lyric_token(w.text) for w in ws]
+    if all(t in LEADING_INTERJECTIONS for t in toks if t):
+        return []
+
+    n = min(len(active), len(levels_db)) if levels_db else len(active)
+    if loud_floor is None or breath_floor is None:
+        lf, bf = vocal_floors(levels_db[:n]) if levels_db else (-28.0, -35.5)
+        loud_floor = lf if loud_floor is None else loud_floor
+        breath_floor = bf if breath_floor is None else breath_floor
+
+    ls = float(ws[0].start)  # type: ignore[arg-type]
+    le = float(ws[-1].end)  # type: ignore[arg-type]
+    durs = [float(w.end) - float(w.start) for w in ws]  # type: ignore[arg-type]
+    med_dur = statistics.median(durs)
+    max_d = max(durs)
+
+    lpk = -99.0
+    if levels_db and n > 0:
+        i0 = max(0, int(ls / frame_s))
+        i1 = min(n, max(i0 + 1, int(round(le / frame_s))))
+        lpk = max(levels_db[i0:i1], default=-99.0)
+
+    defects: list[tuple[str, str]] = []
+
+    # 1. Intra-line voiced holes & trailing post-silence split words
+    if levels_db and n > 0:
+        for j in range(len(ws) - 1):
+            w_end = float(ws[j].end)  # type: ignore[arg-type]
+            nxt_s = float(ws[j + 1].start)  # type: ignore[arg-type]
+            g = nxt_s - w_end
+            if g >= 0.45:
+                h0 = max(0, int((w_end + 0.04) / frame_s))
+                h1 = min(n, int((nxt_s - 0.04) / frame_s))
+                vdur = (
+                    sum(1 for f in range(h0, h1) if active[f] and levels_db[f] >= loud_floor)
+                    * frame_s
+                )
+                qrun = max_q = 0
+                for f in range(h0, h1):
+                    qrun = qrun + 1 if ((not active[f]) or levels_db[f] < breath_floor) else 0
+                    max_q = max(max_q, qrun)
+                if vdur >= 0.35 and max_q * frame_s < 0.22:
+                    defects.append(
+                        (
+                            "intra_voiced_hole",
+                            f"{g:.2f}s gap ({vdur:.2f}s loud singing) between "
+                            f"{ws[j].text!r} and {ws[j + 1].text!r}",
+                        )
+                    )
+                elif (
+                    j == len(ws) - 2
+                    and max_q * frame_s >= 0.35
+                    and durs[-1] <= 0.24
+                    and is_content_word(ws[-1].text)
+                ):
+                    defects.append(
+                        (
+                            "quiet_tail_word",
+                            f"final word {ws[-1].text!r} ({durs[-1]:.2f}s) stranded after "
+                            f"{max_q * frame_s:.2f}s silence",
+                        )
+                    )
+
+    # 2. Quiet reverb-tail words, function-word melisma steals, and relative word squashes
+    non_max_durs = sorted(durs)[:-1] if len(durs) >= 3 else durs
+    non_max_mean = sum(non_max_durs) / max(1, len(non_max_durs))
+
+    for j, w in enumerate(ws):
+        wd = durs[j]
+        tok = toks[j]
+        if not tok:
+            continue
+        if j == 0 and tok in LEADING_INTERJECTIONS:
+            continue
+        content = is_content_word(w.text)
+        if levels_db and n > 0 and lpk > -32.0 and wd <= 0.28:
+            w0 = max(0, int(float(w.start) / frame_s))  # type: ignore[arg-type]
+            w1 = min(n, max(w0 + 1, int(round(float(w.end) / frame_s))))  # type: ignore[arg-type]
+            wpk = max(levels_db[w0:w1], default=-99.0)
+            drop = lpk - wpk
+            if (content and drop >= 14.0) or drop >= 18.5:
+                defects.append(
+                    (
+                        "quiet_tail_word",
+                        f"word {w.text!r} ({wd:.2f}s) sits {drop:.1f} dB below line peak",
+                    )
+                )
+
+        if tok in UNSTRESSED_FUNCTION_WORDS and j < len(ws) - 1 and wd >= 1.25:
+            min_content = min(
+                (durs[k] for k in range(len(ws)) if k != j and is_content_word(ws[k].text)),
+                default=9.0,
+            )
+            if min_content <= 0.22:
+                defects.append(
+                    (
+                        "melisma_steal",
+                        f"function word {w.text!r} spans {wd:.2f}s while content word "
+                        f"collapsed to {min_content:.2f}s",
+                    )
+                )
+
+        if content and med_dur >= 0.30 and non_max_mean >= 0.30 and max_d >= 1.60 and wd <= 0.16:
+            defects.append(
+                (
+                    "relative_squash",
+                    f"content word {w.text!r} squashed to {wd:.2f}s in slow bar "
+                    f"(median {med_dur:.2f}s, max {max_d:.2f}s)",
+                )
+            )
+        elif (
+            0 < j < len(ws) - 1
+            and len(tok) >= 3
+            and wd <= 0.085
+            and durs[j - 1] >= 0.55
+            and max_d >= 2.20
+            and med_dur >= 0.40
+        ):
+            defects.append(
+                (
+                    "relative_squash",
+                    f"word {w.text!r} squashed to {wd * 1000:.0f}ms next to {max_d:.2f}s hold",
+                )
+            )
+
+    return defects
+
+
+def line_prosody_penalty(
+    words: list[Word],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+    *,
+    loud_floor: float | None = None,
+    breath_floor: float | None = None,
+) -> float:
+    """Scalar penalty (`0.0` = clean singing prosody) for A/B gating CTC vs Qwen3 line timings."""
+    weights = {
+        "intra_voiced_hole": 3.0,
+        "quiet_tail_word": 3.0,
+        "melisma_steal": 2.5,
+        "relative_squash": 2.0,
+    }
+    return sum(
+        weights.get(code, 2.0)
+        for code, _ in line_prosody_defects(
+            words,
+            active,
+            levels_db,
+            frame_s,
+            loud_floor=loud_floor,
+            breath_floor=breath_floor,
+        )
+    )
+
+
+def parallel_line_groups(
+    lines: list[Line],
+) -> dict[tuple[str, ...], list[tuple[int, int, list[Word]]]]:
+    """Group lexical lines (`>= 4` tokens) by normalized word sequence (ignoring an optional
+    1-word leading interjection like `'Oh,'`).
+
+    Each entry is `(line_idx, word_offset, matched_timed_words)`.
+    """
+    groups: dict[tuple[str, ...], list[tuple[int, int, list[Word]]]] = {}
+    for i, ln in enumerate(lines):
+        ws = [
+            w
+            for w in ln.words
+            if w.start is not None and w.end is not None and not w.text.lstrip().startswith("(")
+        ]
+        if len(ws) < 4 or all(is_nonlexical_word(w.text) for w in ws):
+            continue
+        toks = [normalize_lyric_token(w.text) for w in ws]
+        if any(not t for t in toks):
+            continue
+        off = 1 if (len(toks) >= 5 and toks[0] in LEADING_INTERJECTIONS) else 0
+        key = tuple(toks[off:])
+        if len(key) >= 4:
+            groups.setdefault(key, []).append((i, off, ws[off:]))
+    return {k: v for k, v in groups.items() if len(v) >= 2}
+
+
+def find_parallel_bar_mismatches(
+    lines: list[Line],
+    *,
+    penalties: dict[int, float] | None = None,
+) -> list[tuple[int, int, str, list[float]]]:
+    """Compare repeated/parallel lines across a song.
+
+    Returns `(bad_line_idx, ref_line_idx, detail, ref_word_durations)` for each mismatched repeat.
+    """
+    out: list[tuple[int, int, str, list[float]]] = []
+    for key, group in parallel_line_groups(lines).items():
+        # Pick cleanest reference bar: lowest prosody penalty (if given), then largest min word dur.
+        ref_li, _, ref_ws = max(
+            group,
+            key=lambda g: (
+                -(penalties.get(g[0], 0.0) if penalties else 0.0),
+                min(float(w.end) - float(w.start) for w in g[2]),  # type: ignore[arg-type]
+            ),
+        )
+        if penalties and penalties.get(ref_li, 0.0) > 0.0:
+            continue
+        ref_durs = [max(0.05, float(w.end) - float(w.start)) for w in ref_ws]  # type: ignore[arg-type]
+        ref_span = max(0.1, float(ref_ws[-1].end) - float(ref_ws[0].start))  # type: ignore[arg-type]
+        ref_shares = [d / ref_span for d in ref_durs]
+
+        for li, _, ws_i in group:
+            if li == ref_li:
+                continue
+            sp_i = max(0.1, float(ws_i[-1].end) - float(ws_i[0].start))  # type: ignore[arg-type]
+            if sp_i < 0.64 * ref_span and (ref_span - sp_i) >= 1.1:
+                out.append(
+                    (
+                        li,
+                        ref_li,
+                        f"bar span {sp_i:.2f}s vs parallel line {ref_li + 1} ({ref_span:.2f}s)",
+                        ref_durs,
+                    )
+                )
+                continue
+            durs_i = [max(0.01, float(w.end) - float(w.start)) for w in ws_i]  # type: ignore[arg-type]
+            shares_i = [d / sp_i for d in durs_i]
+            for k, tok in enumerate(key):
+                d_ref = ref_durs[k]
+                d_cur = durs_i[k]
+                ratio = max(d_ref, d_cur) / max(0.03, min(d_ref, d_cur))
+                share_flip = (
+                    abs(shares_i[k] - ref_shares[k]) >= 0.34
+                    and ratio >= 3.0
+                    and k < len(key) - 1
+                    and tok in UNSTRESSED_FUNCTION_WORDS
+                )
+                word_collapse = d_ref >= 0.48 and d_cur <= 0.12 and ratio >= 4.5
+                if share_flip or word_collapse:
+                    out.append(
+                        (
+                            li,
+                            ref_li,
+                            f"word {tok!r} spans {d_cur:.2f}s vs {d_ref:.2f}s on parallel line {ref_li + 1}",
+                            ref_durs,
+                        )
+                    )
+                    break
+    return out
+
+
+def detect_early_line_cutoffs(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+) -> list[tuple[int, float, str]]:
+    """Detect lines that ended >=0.65s early while continuous loud singing finishes before a breath.
+
+    Returns `(line_idx, true_tail_end_s, detail)`.
+    """
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0 or not lines:
+        return []
+    loud_floor, breath_floor = vocal_floors(levels_db[:n])
+    near_f = max(1, int(round(0.20 / frame_s)))
+    max_dip_f = max(1, int(round(0.16 / frame_s)))
+
+    found: list[tuple[int, float, str]] = []
+    for i, ln in enumerate(lines):
+        ws = [w for w in ln.words if w.start is not None and w.end is not None]
+        if not ws or all(is_nonlexical_word(w.text) for w in ws):
+            continue
+        le = float(ws[-1].end)  # type: ignore[arg-type]
+        nxt_starts = [
+            float(w.start) for nxt in lines[i + 1 :] for w in nxt.words if w.start is not None
+        ]
+        nxt_s = nxt_starts[0] if nxt_starts else n * frame_s
+        if not (0.70 <= (nxt_s - le) <= 3.5):
+            continue
+        t0_f = max(0, int(round(le / frame_s)))
+        t1_f = min(n, int(nxt_s / frame_s))
+        if not any(
+            active[f] and levels_db[f] >= loud_floor for f in range(t0_f, min(t1_f, t0_f + near_f))
+        ):
+            continue
+        f = t0_f
+        dip = 0
+        loud_cnt = 0
+        last_loud = t0_f
+        while f < t1_f:
+            if active[f] and levels_db[f] >= loud_floor:
+                loud_cnt += 1
+                last_loud = f
+                dip = 0
+            else:
+                dip += 1
+                if dip > max_dip_f and loud_cnt > 0:
+                    break
+            f += 1
+        rem_quiet = (
+            sum(
+                1
+                for k in range(last_loud + 1, t1_f)
+                if (not active[k]) or levels_db[k] < breath_floor
+            )
+            * frame_s
+        )
+        loud_s = loud_cnt * frame_s
+        if loud_s >= 0.65 and rem_quiet >= 0.22:
+            tail_end = round((last_loud + 1) * frame_s, 3)
+            found.append(
+                (
+                    i,
+                    tail_end,
+                    f"{loud_s:.2f}s of loud singing continues immediately after line end "
+                    f"({le:.2f}–{tail_end:.2f}s) before breath",
+                )
+            )
+    return found
+
+
+def realign_words_with_prosody(
+    words: list[Word],
+    w0: float,
+    w1: float,
+    active: list[bool],
+    levels_db: list[float],
+    onset_strength: list[float],
+    frame_s: float,
+    *,
+    prior_weights: list[float] | None = None,
+) -> None:
+    """Place `words` across `[w0, w1]` using either a parallel chorus sibling's empirical weights
+    or capped function-word + syllable + phrase-final melisma weights, snapping word transitions
+    to local consonant occlusion dips and vocal onset peaks.
+    """
+    if not words or frame_s <= 0:
+        return
+    k_words = len(words)
+    w1 = max(w1, w0 + 0.07 * k_words)
+    n = min(len(active), len(levels_db)) if levels_db else len(active)
+    f0 = max(0, int(round(w0 / frame_s)))
+    f1 = (
+        min(n, max(f0 + 2, int(round(w1 / frame_s)))) if n > 0 else max(2, int(round(w1 / frame_s)))
+    )
+
+    # Active-frame timeline so word durations never stretch across internal breath silences.
+    act_frames = [f for f in range(f0, f1) if active[f]] if n > 0 else []
+    if len(act_frames) >= max(4, k_words * 2):
+        timeline = [f * frame_s for f in act_frames]
+    else:
+        steps = max(4, f1 - f0)
+        timeline = [w0 + (w1 - w0) * s / steps for s in range(steps)]
+    active_dur = len(timeline) * frame_s
+
+    if prior_weights is not None and len(prior_weights) == k_words and sum(prior_weights) > 0:
+        tot = sum(prior_weights)
+        targets = [active_dur * (pw / tot) for pw in prior_weights]
+    else:
+        # Prosodic singing allocation:
+        #   - Non-final unstressed 1-syllable function words get compact duration (<=0.42s).
+        #   - Content words scale with syllable count, and excess sustained singing in slow ballad
+        #     bars routes preferentially to the phrase-final word (and comma-delimited cadences).
+        base: list[float] = []
+        caps: list[float] = []
+        flex: list[float] = []
+        for idx, w in enumerate(words):
+            is_last = idx == k_words - 1
+            has_comma = w.text.rstrip().endswith((",", ";", ":"))
+            syl = estimate_syllables(w.text)
+            if not is_last and not has_comma and is_unstressed_function_word(w.text):
+                base.append(min(0.24, 0.18 * syl))
+                caps.append(0.42)
+                flex.append(0.15)
+            elif is_last:
+                base.append(0.42 * syl)
+                caps.append(99.0)
+                flex.append(2.6 + 0.4 * syl)
+            elif has_comma:
+                base.append(0.36 * syl)
+                caps.append(2.2)
+                flex.append(1.1 * syl)
+            else:
+                base.append(0.34 * syl)
+                caps.append(2.4)
+                flex.append(0.85 * syl)
+
+        sum_base = sum(base)
+        if active_dur <= sum_base:
+            targets = [active_dur * (b / max(1e-6, sum_base)) for b in base]
+        else:
+            targets = list(base)
+            extra = active_dur - sum_base
+            for _ in range(3):
+                open_idx = [j for j in range(k_words) if targets[j] < caps[j] - 1e-4]
+                if not open_idx or extra <= 1e-4:
+                    break
+                f_sum = sum(flex[j] for j in open_idx)
+                used = 0.0
+                for j in open_idx:
+                    add = min(caps[j] - targets[j], extra * (flex[j] / max(1e-6, f_sum)))
+                    targets[j] += add
+                    used += add
+                extra -= used
+            if extra > 1e-4:
+                targets[-1] += extra
+
+    # Map cumulative target durations onto the active-frame timeline.
+    m = len(timeline)
+    tot_t = max(1e-6, sum(targets))
+    ideal_bounds: list[float] = [timeline[0]]
+    acc = 0.0
+    for j in range(k_words - 1):
+        acc += targets[j]
+        idx_t = min(m - 1, max(0, int(round((acc / tot_t) * (m - 1)))))
+        ideal_bounds.append(timeline[idx_t])
+    ideal_bounds.append(max(w1, timeline[-1] + frame_s))
+
+    # Snap interior boundaries to local consonant dips + vocal onset peaks within ±0.24s.
+    if levels_db and n > 0 and k_words >= 2:
+        has_ons = len(onset_strength) >= n
+        line_pk = max(levels_db[f0:f1], default=-20.0)
+        rad_f = max(1, int(round(0.24 / frame_s)))
+        for b_idx in range(1, k_words):
+            prev_b = ideal_bounds[b_idx - 1]
+            next_b_approx = ideal_bounds[b_idx + 1]
+            prev_min = 0.12 if is_unstressed_function_word(words[b_idx - 1].text) else 0.22
+            next_min = 0.12 if is_unstressed_function_word(words[b_idx].text) else 0.22
+            lo_t = prev_b + prev_min
+            hi_t = next_b_approx - next_min
+            if hi_t <= lo_t + frame_s:
+                ideal_bounds[b_idx] = min(
+                    max(ideal_bounds[b_idx], prev_b + 0.08), next_b_approx - 0.08
+                )
+                continue
+            center_f = int(round(ideal_bounds[b_idx] / frame_s))
+            prev_f = max(f0, int(round(prev_b / frame_s)))
+            s_lo = max(f0 + 1, int(round(lo_t / frame_s)), center_f - rad_f)
+            s_hi = min(f1 - 1, int(round(hi_t / frame_s)), center_f + rad_f)
+            if s_hi <= s_lo:
+                ideal_bounds[b_idx] = max(lo_t, min(hi_t, ideal_bounds[b_idx]))
+                continue
+            best_f = min(max(center_f, s_lo), s_hi)
+            best_score = -1e9
+            for f in range(s_lo, s_hi + 1):
+                # Never trap the preceding word inside a silent stop-consonant closure.
+                prev_word_pk = max(levels_db[prev_f : max(prev_f + 1, f)], default=-99.0)
+                if prev_word_pk < line_pk - 13.5:
+                    continue
+                win_lo = max(f0, f - 5)
+                win_hi = min(f1, f + 6)
+                neigh_pk = max(levels_db[win_lo:win_hi], default=levels_db[f])
+                # Prefer the rising attack right after a consonant dip (`f-1` or `f-2` is the trough).
+                trough = min(levels_db[max(f0, f - 2) : f + 1])
+                dip_db = max(0.0, neigh_pk - trough)
+                attack_bonus = 2.0 if levels_db[min(f1 - 1, f + 1)] >= trough + 3.0 else 0.0
+                ons = onset_strength[f] if has_ons else 0.0
+                dist_pen = 4.5 * (abs(f - center_f) / max(1, rad_f))
+                score = dip_db + attack_bonus + 10.0 * ons - dist_pen
+                if score > best_score:
+                    best_score = score
+                    best_f = f
+            ideal_bounds[b_idx] = round(best_f * frame_s, 3)
+
+    # Enforce strict monotonicity and active-pause breaks between consecutive words.
+    for j, w in enumerate(words):
+        s = max(w0 if j == 0 else float(words[j - 1].end), ideal_bounds[j])  # type: ignore[arg-type]
+        e = max(s + 0.06, ideal_bounds[j + 1])
+        # Trim trailing inactive frames on interior words so real intra-line breaths stay clean.
+        if j < k_words - 1 and n > 0:
+            sf = max(0, int(round(s / frame_s)))
+            ef = min(n, max(sf + 1, int(round(e / frame_s))))
+            act_sub = [f for f in range(sf, ef) if active[f]]
+            if act_sub:
+                s = max(s, act_sub[0] * frame_s)
+                e = max(s + 0.06, min(e, (act_sub[-1] + 1) * frame_s))
+        w.start = round(s, 3)
+        w.end = round(e, 3)
+        w.confidence = 0.60
+
+
+def repair_prosody_and_cutoffs(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    onset_strength: list[float],
+    frame_s: float,
+    *,
+    ctc_repair: Callable[[list[Word], float, float], bool] | None = None,
+) -> int:
+    """Closed-loop Stage 3.6 self-audit & repair across all lines of a track.
+
+    1. Trims post-silence tail words that invaded the next line's opening syllable (e.g. L38->L39).
+    2. Absorbs continuous pre-breath singing cut off immediately after `line.end` (e.g. L45).
+    3. Repairs any line with intra-bar prosody/acoustic defects or parallel-chorus mismatch,
+       borrowing healthy chorus sibling proportions whenever available.
+    """
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0 or not lines:
+        return 0
+    loud_floor, breath_floor = vocal_floors(levels_db[:n])
+    repaired_lines: set[int] = set()
+    target_windows: dict[int, tuple[float, float]] = {}
+
+    # Step A: Trim stranded post-silence tail word that invaded next line's post-breath attack.
+    min_sil_f = max(1, int(round(0.35 / frame_s)))
+    for i in range(len(lines) - 1):
+        ws = [
+            w
+            for w in lines[i].words
+            if w.start is not None and w.end is not None and is_alignable(w.text)
+        ]
+        nxt_ws = [
+            w
+            for w in lines[i + 1].words
+            if w.start is not None and w.end is not None and is_alignable(w.text)
+        ]
+        if len(ws) < 3 or not nxt_ws or all(is_nonlexical_word(w.text) for w in ws):
+            continue
+        last_w = ws[-1]
+        prev_w = ws[-2]
+        last_dur = float(last_w.end) - float(last_w.start)  # type: ignore[arg-type]
+        gap_in = float(last_w.start) - float(prev_w.end)  # type: ignore[arg-type]
+        gap_nxt = float(nxt_ws[0].start) - float(last_w.end)  # type: ignore[arg-type]
+        if last_dur <= 0.24 and gap_in >= 0.45 and gap_nxt <= 0.14:
+            f_a = max(0, int(float(prev_w.end) / frame_s))  # type: ignore[arg-type]
+            f_b = min(n, int(round(float(last_w.start) / frame_s)))  # type: ignore[arg-type]
+            qrun = 0
+            sil_start_f: int | None = None
+            for f in range(f_a, f_b):
+                if (not active[f]) or levels_db[f] < breath_floor:
+                    if qrun == 0:
+                        cand_start = f
+                    qrun += 1
+                    if qrun >= min_sil_f and sil_start_f is None:
+                        sil_start_f = cand_start  # type: ignore[possibly-undefined]
+                else:
+                    qrun = 0
+            if sil_start_f is not None:
+                true_end = max(float(ws[0].start) + 0.5, sil_start_f * frame_s)  # type: ignore[arg-type]
+                stolen_start = float(last_w.start)  # type: ignore[arg-type]
+                target_windows[i] = (float(ws[0].start), true_end)  # type: ignore[arg-type]
+                # Give the post-silence onset back to next line's opening word
+                if stolen_start < float(nxt_ws[0].start):  # type: ignore[arg-type]
+                    nxt_ws[0].start = round(stolen_start, 3)
+                repaired_lines.add(i)
+
+    # Step B: Absorb continuous pre-breath early-cutoff tails (0.7s-3.5s gap blind spot).
+    for li, tail_end, _ in detect_early_line_cutoffs(lines, active, levels_db, frame_s):
+        ws = [w for w in lines[li].words if w.start is not None and w.end is not None]
+        if ws:
+            cur_s = target_windows.get(li, (float(ws[0].start), float(ws[-1].end)))[0]  # type: ignore[arg-type]
+            target_windows[li] = (cur_s, tail_end)
+            repaired_lines.add(li)
+
+    # Step C: Compute per-line prosody penalties and parallel chorus sibling priors.
+    penalties = {
+        i: line_prosody_penalty(
+            ln.words, active, levels_db, frame_s, loud_floor=loud_floor, breath_floor=breath_floor
+        )
+        for i, ln in enumerate(lines)
+    }
+    for i, pen in penalties.items():
+        if pen > 0.0:
+            repaired_lines.add(i)
+
+    priors: dict[int, list[float]] = {}
+    for bad_li, _ref_li, _detail, ref_durs in find_parallel_bar_mismatches(
+        lines, penalties=penalties
+    ):
+        repaired_lines.add(bad_li)
+        priors[bad_li] = ref_durs
+
+    # Also lend healthy parallel chorus weights to any bar already flagged by penalties/cutoff!
+    for _key, group in parallel_line_groups(lines).items():
+        clean_refs = [
+            g for g in group if penalties.get(g[0], 9.0) == 0.0 and g[0] not in repaired_lines
+        ]
+        if not clean_refs:
+            continue
+        ref_li, _, ref_ws = max(
+            clean_refs,
+            key=lambda g: min(float(w.end) - float(w.start) for w in g[2]),  # type: ignore[arg-type]
+        )
+        ref_durs = [max(0.05, float(w.end) - float(w.start)) for w in ref_ws]  # type: ignore[arg-type]
+        for li, _off, _ws_i in group:
+            if li != ref_li and li in repaired_lines and li not in priors:
+                priors[li] = ref_durs
+
+    if not repaired_lines:
+        return 0
+
+    # Step D: Repair each flagged bar inside its clean window [w0, w1].
+    fixed = 0
+    for li in sorted(repaired_lines):
+        ln = lines[li]
+        ws = [w for w in ln.words if is_alignable(w.text) and not w.text.lstrip().startswith("(")]
+        timed = [w for w in ws if w.start is not None and w.end is not None]
+        if len(timed) < 2:
+            continue
+        w0, w1 = target_windows.get(li, (float(timed[0].start), float(timed[-1].end)))  # type: ignore[arg-type]
+        prev_ends = [float(w.end) for prev in lines[:li] for w in prev.words if w.end is not None]
+        nxt_starts = [
+            float(w.start) for nxt in lines[li + 1 :] for w in nxt.words if w.start is not None
+        ]
+        if prev_ends:
+            w0 = max(w0, prev_ends[-1])
+        if nxt_starts:
+            w1 = min(w1, nxt_starts[0] - 0.02)
+        if w1 <= w0 + 0.12:
+            continue
+
+        # Build prior weights aligned to full `ws` (handling 1-word leading interjection offset).
+        line_prior = priors.get(li)
+        if line_prior is not None and len(line_prior) == len(ws) - 1:
+            tok0 = normalize_lyric_token(ws[0].text)
+            line_prior = [0.28, *line_prior] if tok0 in LEADING_INTERJECTIONS else None
+        elif line_prior is not None and len(line_prior) != len(ws):
+            line_prior = None
+
+        # Try CTC first ONLY if we changed the window (e.g. cutoff extension) and have no chorus prior
+        used_ctc = False
+        if ctc_repair is not None and li in target_windows and line_prior is None:
+            trial = [w.model_copy(deep=True) for w in ws]
+            for tw in trial:
+                tw.start = tw.end = tw.confidence = None
+            if ctc_repair(trial, w0, w1) and all(tw.timed for tw in trial):
+                pen_t = line_prosody_penalty(
+                    trial,
+                    active,
+                    levels_db,
+                    frame_s,
+                    loud_floor=loud_floor,
+                    breath_floor=breath_floor,
+                )
+                if pen_t == 0.0:
+                    for dst, src in zip(ws, trial, strict=True):
+                        dst.start, dst.end, dst.confidence = src.start, src.end, src.confidence
+                    used_ctc = True
+
+        if not used_ctc:
+            realign_words_with_prosody(
+                ws,
+                w0,
+                w1,
+                active,
+                levels_db,
+                onset_strength,
+                frame_s,
+                prior_weights=line_prior,
+            )
+        fixed += 1
+        log.info(
+            "prosody repair fixed line %d (%.2f-%.2fs, prior=%s): %r",
+            li + 1,
+            w0,
+            w1,
+            bool(line_prior),
+            ln.text,
+        )
+
+    return fixed

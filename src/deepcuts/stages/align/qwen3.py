@@ -673,7 +673,12 @@ class Qwen3Aligner:
                 ctc_repair=ctc_repair,
             )
         self._refine_lines_with_ctc(
-            out, feats.active, feats.frame_s, ctc_repair, line_bounds=line_bounds
+            out,
+            feats.active,
+            feats.frame_s,
+            ctc_repair,
+            line_bounds=line_bounds,
+            levels_db=feats.levels_db,
         )
         repaired = repair_pileups(
             out,
@@ -705,6 +710,20 @@ class Qwen3Aligner:
             self._recover_anchored_melisma_starts(
                 out, offset, feats.active, feats.levels_db, feats.frame_s
             )
+
+        # Stage 3.6: Closed-loop intra-bar prosody, early-cutoff tail absorption, & chorus priors.
+        from deepcuts.stages.align.prosody import repair_prosody_and_cutoffs
+
+        prosody_fixed = repair_prosody_and_cutoffs(
+            out,
+            feats.active,
+            feats.levels_db,
+            feats.onset_strength,
+            feats.frame_s,
+            ctc_repair=ctc_repair,
+        )
+        if prosody_fixed:
+            log.info("prosody & chorus-prior repair fixed %d bar(s)", prosody_fixed)
 
         # Stage 4: Sustained sung-vowel hold, breath-locked non-lexical layout, parentheticals.
         fit_to_voicing(
@@ -776,13 +795,23 @@ class Qwen3Aligner:
         ctc_repair,
         *,
         line_bounds: list[tuple[float, float]] | None = None,
+        levels_db: list[float] | None = None,
     ) -> None:
         """Refine intra-line word boundaries at 20ms CTC resolution inside Qwen3's line windows.
 
-        Melisma lines (mean word duration > 0.75s, e.g. long held vowels where speech CTC
-        hallucinates extra transitions) keep Qwen3's singing-trained timings untouched.
+        A/B-gated by `line_prosody_penalty`:
+          - Clean slow/melisma lines (mean word duration > 0.75s and zero prosody defects) keep
+            Qwen3's singing-trained timings untouched.
+          - Normal-speed lines only accept CTC if CTC introduces zero prosody/reverb-tail defects
+            (preventing speech-trained CTC from dumping held sung vowels onto breath releases).
+          - Slow lines where Qwen3 committed a melisma steal (`qwen_pen > 0`) allow CTC to rescue
+            them when CTC strictly improves bar health.
         """
+        from deepcuts.stages.align.prosody import line_prosody_penalty, vocal_floors
+
         n_act = len(active)
+        lv = levels_db if levels_db is not None else []
+        lf, bf = vocal_floors(lv[:n_act]) if lv else (-28.0, -35.5)
         for i, line in enumerate(lines):
             alignable = [w for w in line.words if is_alignable(w.text)]
             if len(alignable) < 2 or line.start is None or line.end is None:
@@ -790,8 +819,18 @@ class Qwen3Aligner:
             if all(is_nonlexical_word(w.text) for w in alignable):
                 continue  # non-lexical vocalizations are handled by singing Qwen3 + breath layout
             span = line.end - line.start
-            if span <= 0.15 or (span / len(alignable)) > 0.75:
-                continue  # slow/melisma line: keep singing-trained Qwen3 timings
+            if span <= 0.15:
+                continue
+            is_slow = (span / len(alignable)) > 0.75
+            qwen_pen = (
+                line_prosody_penalty(
+                    line.words, active, lv, frame_s, loud_floor=lf, breath_floor=bf
+                )
+                if lv
+                else 0.0
+            )
+            if is_slow and qwen_pen == 0.0:
+                continue  # clean slow/melisma line: keep singing-trained Qwen3 timings
             prev_end = lines[i - 1].end if (i > 0 and lines[i - 1].end is not None) else 0.0
             next_start = (
                 lines[i + 1].start
@@ -827,6 +866,14 @@ class Qwen3Aligner:
                         fb = min(n_act, max(fa + 1, int(round(orig_last_end / frame_s))))
                         if sum(1 for f in range(fa, fb) if active[f]) / max(1, fb - fa) >= 0.65:
                             timed_t[-1].end = orig_last_end
+                    if lv:
+                        ctc_pen = line_prosody_penalty(
+                            trial, active, lv, frame_s, loud_floor=lf, breath_floor=bf
+                        )
+                        if is_slow and ctc_pen >= qwen_pen:
+                            continue
+                        if not is_slow and ctc_pen > qwen_pen:
+                            continue
                     line.words = trial
 
     @staticmethod

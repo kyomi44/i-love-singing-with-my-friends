@@ -44,6 +44,12 @@ class HealthIssue:
         "lead_in_backing",
         "uncovered_vocals",
         "late_line_onset",
+        "early_line_cutoff",
+        "intra_voiced_hole",
+        "quiet_tail_word",
+        "melisma_steal",
+        "relative_squash",
+        "parallel_bar_mismatch",
         "crop_wer_mismatch",
     ]
     line_idx: int  # 0-based
@@ -287,7 +293,18 @@ def check_alignment(
                         )
                     )
 
+    issues.extend(check_parallel_bars(lines))
     return issues
+
+
+def check_parallel_bars(lines: list[Line]) -> list[HealthIssue]:
+    """Tier-1 zero-label self-consistency check across repeated/parallel chorus or verse bars."""
+    from deepcuts.stages.align.prosody import find_parallel_bar_mismatches
+
+    return [
+        HealthIssue("parallel_bar_mismatch", bad_li, detail, severity="warn")
+        for bad_li, _ref_li, detail, _ref_durs in find_parallel_bar_mismatches(lines)
+    ]
 
 
 # ---- Tier 1: Stem-leakage detection ----------------------------------------------------
@@ -535,6 +552,35 @@ def _check_song_uncovered_vocals(vocals_wav: Path, lines: list[Line]) -> list[He
     feats = extract_vocal_features(vocals_wav, use_vad=False, use_f0=False)
     issues = check_uncovered_vocals(lines, feats.active, feats.levels_db, feats.frame_s)
     issues.extend(check_late_line_onsets(lines, feats.active, feats.levels_db, feats.frame_s))
+    issues.extend(check_prosody_and_cutoffs(lines, feats.active, feats.levels_db, feats.frame_s))
+    return issues
+
+
+def check_prosody_and_cutoffs(
+    lines: list[Line],
+    active: list[bool],
+    levels_db: list[float],
+    frame_s: float,
+) -> list[HealthIssue]:
+    """Tier-2 zero-label intra-bar prosody, reverb-tail word, & pre-breath early-cutoff eval."""
+    from deepcuts.stages.align.prosody import (
+        detect_early_line_cutoffs,
+        line_prosody_defects,
+        vocal_floors,
+    )
+
+    n = min(len(active), len(levels_db))
+    if n == 0 or frame_s <= 0 or not lines:
+        return []
+    lf, bf = vocal_floors(levels_db[:n])
+    issues: list[HealthIssue] = []
+    for i, ln in enumerate(lines):
+        for code, detail in line_prosody_defects(
+            ln.words, active, levels_db, frame_s, loud_floor=lf, breath_floor=bf
+        ):
+            issues.append(HealthIssue(code, i, detail, severity="warn"))  # type: ignore[arg-type]
+    for li, _tail_end, detail in detect_early_line_cutoffs(lines, active, levels_db, frame_s):
+        issues.append(HealthIssue("early_line_cutoff", li, detail, severity="error"))
     return issues
 
 

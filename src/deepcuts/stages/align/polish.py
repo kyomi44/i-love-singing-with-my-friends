@@ -18,6 +18,7 @@ from __future__ import annotations
 from deepcuts.models import Line
 from deepcuts.stages.align.coarse import LineMatch
 from deepcuts.stages.align.matching import is_nonlexical_word
+from deepcuts.stages.align.prosody import is_unstressed_function_word
 
 
 def fit_to_voicing(
@@ -82,7 +83,17 @@ def fit_to_voicing(
     for i, w in enumerate(words):
         next_start = words[i + 1].start if i + 1 < len(words) else n * frame_s
         gap_after = next_start - w.end  # type: ignore[operator]
-        is_phrase_end = (i == len(words) - 1) or (id(w) in phrase_end_ids) or (gap_after >= 0.35)
+        subphrase_gap = False
+        if gap_after >= 0.35:
+            has_clause_punct = w.text.rstrip().endswith((",", ";", ":", "—", "?", "!"))
+            if has_clause_punct or not is_unstressed_function_word(w.text):
+                subphrase_gap = True
+            else:
+                g0 = max(0, int(w.end / frame_s))  # type: ignore[operator]
+                g1 = min(n, max(g0 + 1, int(round(next_start / frame_s))))  # type: ignore[operator]
+                act_ratio = sum(1 for f in range(g0, g1) if active[f]) / max(1, g1 - g0)
+                subphrase_gap = act_ratio < 0.80
+        is_phrase_end = (i == len(words) - 1) or (id(w) in phrase_end_ids) or subphrase_gap
         if not is_phrase_end:
             cap = min(next_start, w.end + 0.12)  # type: ignore[operator,type-var]
             f = int(round(w.end / frame_s))  # type: ignore[operator]
