@@ -209,17 +209,21 @@ def line_prosody_defects(
                     )
                 )
 
-        if tok in UNSTRESSED_FUNCTION_WORDS and j < len(ws) - 1 and wd >= 1.25:
+        if (
+            tok in UNSTRESSED_FUNCTION_WORDS
+            and j < len(ws) - 1
+            and not w.text.rstrip().endswith((",", ";", ":", "—"))
+            and wd >= 1.25
+        ):
             min_content = min(
                 (durs[k] for k in range(len(ws)) if k != j and is_content_word(ws[k].text)),
                 default=9.0,
             )
-            if min_content <= 0.22:
+            if min_content <= 0.22 or wd >= 1.35:
                 defects.append(
                     (
                         "melisma_steal",
-                        f"function word {w.text!r} spans {wd:.2f}s while content word "
-                        f"collapsed to {min_content:.2f}s",
+                        f"function word {w.text!r} spans {wd:.2f}s (min content word {min_content:.2f}s)",
                     )
                 )
 
@@ -383,9 +387,11 @@ def detect_early_line_cutoffs(
     n = min(len(active), len(levels_db))
     if n == 0 or frame_s <= 0 or not lines:
         return []
-    loud_floor, breath_floor = vocal_floors(levels_db[:n])
-    near_f = max(1, int(round(0.20 / frame_s)))
-    max_dip_f = max(1, int(round(0.16 / frame_s)))
+    loud_floor, _ = vocal_floors(levels_db[:n])
+    dip_floor = loud_floor - 3.5  # >=17 dB below p95 handles reverbed ballad breath valleys
+    near_f = max(1, int(round(0.34 / frame_s)))
+    max_dip_f = max(1, int(round(0.24 / frame_s)))
+    min_breath_f = max(1, int(round(0.18 / frame_s)))
 
     found: list[tuple[int, float, str]] = []
     for i, ln in enumerate(lines):
@@ -397,18 +403,24 @@ def detect_early_line_cutoffs(
             float(w.start) for nxt in lines[i + 1 :] for w in nxt.words if w.start is not None
         ]
         nxt_s = nxt_starts[0] if nxt_starts else n * frame_s
-        if not (0.70 <= (nxt_s - le) <= 3.5):
+        if not (0.70 <= (nxt_s - le) <= 4.5):
             continue
         t0_f = max(0, int(round(le / frame_s)))
         t1_f = min(n, int(nxt_s / frame_s))
-        if not any(
-            active[f] and levels_db[f] >= loud_floor for f in range(t0_f, min(t1_f, t0_f + near_f))
-        ):
+        first_loud = next(
+            (
+                f
+                for f in range(t0_f, min(t1_f, t0_f + near_f))
+                if active[f] and levels_db[f] >= loud_floor
+            ),
+            None,
+        )
+        if first_loud is None:
             continue
-        f = t0_f
+        f = first_loud
         dip = 0
         loud_cnt = 0
-        last_loud = t0_f
+        last_loud = first_loud
         while f < t1_f:
             if active[f] and levels_db[f] >= loud_floor:
                 loud_cnt += 1
@@ -416,19 +428,18 @@ def detect_early_line_cutoffs(
                 dip = 0
             else:
                 dip += 1
-                if dip > max_dip_f and loud_cnt > 0:
+                if dip > max_dip_f:
                     break
             f += 1
-        rem_quiet = (
-            sum(
-                1
-                for k in range(last_loud + 1, t1_f)
-                if (not active[k]) or levels_db[k] < breath_floor
-            )
-            * frame_s
-        )
+        qrun = max_qrun = 0
+        for k in range(last_loud + 1, t1_f):
+            if (not active[k]) or levels_db[k] < dip_floor:
+                qrun += 1
+                max_qrun = max(max_qrun, qrun)
+            else:
+                qrun = 0
         loud_s = loud_cnt * frame_s
-        if loud_s >= 0.65 and rem_quiet >= 0.22:
+        if loud_s >= 0.65 and max_qrun >= min_breath_f:
             tail_end = round((last_loud + 1) * frame_s, 3)
             found.append(
                 (
@@ -667,13 +678,37 @@ def repair_prosody_and_cutoffs(
                     nxt_ws[0].start = round(stolen_start, 3)
                 repaired_lines.add(i)
 
-    # Step B: Absorb continuous pre-breath early-cutoff tails (0.7s-3.5s gap blind spot).
+    # Step B: Absorb continuous pre-breath early-cutoff tails (0.7s-4.5s gap blind spot),
+    # and if the next line lagged a post-breath entrance right after that breath, snap it too.
+    dip_floor = loud_floor - 3.5
+    min_breath_f = max(1, int(round(0.18 / frame_s)))
     for li, tail_end, _ in detect_early_line_cutoffs(lines, active, levels_db, frame_s):
         ws = [w for w in lines[li].words if w.start is not None and w.end is not None]
         if ws:
             cur_s = target_windows.get(li, (float(ws[0].start), float(ws[-1].end)))[0]  # type: ignore[arg-type]
             target_windows[li] = (cur_s, tail_end)
             repaired_lines.add(li)
+            if li + 1 < len(lines):
+                nxt_ws = [
+                    w for w in lines[li + 1].words if w.start is not None and w.end is not None
+                ]
+                if nxt_ws:
+                    fa = min(n, int(round(tail_end / frame_s)))
+                    fb = min(n, int(float(nxt_ws[0].start) / frame_s))  # type: ignore[arg-type]
+                    qrun = 0
+                    breath_end: int | None = None
+                    for f in range(fa, fb):
+                        if (not active[f]) or levels_db[f] < dip_floor:
+                            qrun += 1
+                            if qrun >= min_breath_f:
+                                breath_end = f + 1
+                        elif breath_end is not None and active[f] and levels_db[f] >= loud_floor:
+                            cand_s = round(f * frame_s, 3)
+                            if float(nxt_ws[0].start) - cand_s >= 0.14:  # type: ignore[arg-type]
+                                nxt_ws[0].start = cand_s
+                            break
+                        else:
+                            qrun = 0
 
     # Step C: Compute per-line prosody penalties and parallel chorus sibling priors.
     penalties = {

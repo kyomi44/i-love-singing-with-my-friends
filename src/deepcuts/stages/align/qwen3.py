@@ -711,7 +711,17 @@ class Qwen3Aligner:
                 out, offset, feats.active, feats.levels_db, feats.frame_s
             )
 
-        # Stage 3.6: Closed-loop intra-bar prosody, early-cutoff tail absorption, & chorus priors.
+        # Stage 4: Sustained sung-vowel hold, closed-loop Stage 3.6 prosody/cutoff/chorus repair,
+        # breath-locked non-lexical layout, and parentheticals.
+        fit_to_voicing(
+            out,
+            feats.active,
+            feats.f0_voiced,
+            feats.frame_s,
+            has_f0=feats.has_f0,
+            levels_db=feats.levels_db,
+            onset_strength=feats.onset_strength,
+        )
         from deepcuts.stages.align.prosody import repair_prosody_and_cutoffs
 
         prosody_fixed = repair_prosody_and_cutoffs(
@@ -724,17 +734,15 @@ class Qwen3Aligner:
         )
         if prosody_fixed:
             log.info("prosody & chorus-prior repair fixed %d bar(s)", prosody_fixed)
-
-        # Stage 4: Sustained sung-vowel hold, breath-locked non-lexical layout, parentheticals.
-        fit_to_voicing(
-            out,
-            feats.active,
-            feats.f0_voiced,
-            feats.frame_s,
-            has_f0=feats.has_f0,
-            levels_db=feats.levels_db,
-            onset_strength=feats.onset_strength,
-        )
+            fit_to_voicing(
+                out,
+                feats.active,
+                feats.f0_voiced,
+                feats.frame_s,
+                has_f0=feats.has_f0,
+                levels_db=feats.levels_db,
+                onset_strength=feats.onset_strength,
+            )
         align_nonlexical_lines_to_breaths(
             out,
             feats.active,
